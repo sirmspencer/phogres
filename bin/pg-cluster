@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# manages a local postgres cluster used only for comparison tests
+set -euo pipefail
+
+PG_BIN="${PG_BIN:-/opt/homebrew/opt/postgresql@17/bin}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DATA="$ROOT/local/pg-cluster/data"
+LOG="$ROOT/local/pg-cluster/postgres.log"
+PORT="${PG_TESTER_PORT:-54329}"
+DB="pg_tester"
+
+case "${1:-}" in
+  init)
+    if [ -d "$DATA" ]; then echo "already initialized: $DATA"; exit 0; fi
+    mkdir -p "$(dirname "$DATA")"
+    "$PG_BIN/initdb" -D "$DATA" -U postgres --auth=trust -E UTF8 --locale=C >/dev/null
+    echo "initialized $DATA"
+    ;;
+  start)
+    "$PG_BIN/pg_ctl" -D "$DATA" -l "$LOG" -o "-p $PORT -k /tmp -c listen_addresses=localhost" -w start
+    "$PG_BIN/psql" -h localhost -p "$PORT" -U postgres -tAc "select 1 from pg_database where datname='$DB'" | grep -q 1 \
+      || "$PG_BIN/createdb" -h localhost -p "$PORT" -U postgres "$DB"
+    ;;
+  stop)
+    "$PG_BIN/pg_ctl" -D "$DATA" -w stop
+    ;;
+  status)
+    "$PG_BIN/pg_ctl" -D "$DATA" status || true
+    ;;
+  psql)
+    shift; exec "$PG_BIN/psql" -h localhost -p "$PORT" -U postgres "$DB" "$@"
+    ;;
+  *)
+    echo "usage: bin/pg-cluster {init|start|stop|status|psql}"; exit 1
+    ;;
+esac
