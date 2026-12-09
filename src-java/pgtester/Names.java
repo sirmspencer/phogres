@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
 
-/** schema qualified names, mirroring pg-tester.names. objects are keyed by "schema.name";
+/** schema qualified names. objects are keyed by "schema.name";
  *  names written without a schema resolve against the session's search_path */
 final class Names {
     private Names() {}

@@ -17,7 +17,7 @@
            [net.sf.jsqlparser.statement.drop Drop]
            [net.sf.jsqlparser.statement.insert Insert InsertConflictAction InsertConflictTarget ParenthesedInsert]
            [net.sf.jsqlparser.statement.update ParenthesedUpdate Update UpdateSet]
-           [net.sf.jsqlparser.statement.select AllColumns AllTableColumns Distinct GroupByElement Join OrderByElement OrderByElement$NullOrdering ExceptOp IntersectOp LateralSubSelect MinusOp ParenthesedFromItem ParenthesedSelect PlainSelect Select SelectItem SetOperation SetOperationList UnionOp Values WithItem]))
+           [net.sf.jsqlparser.statement.select AllColumns AllTableColumns Distinct GroupByElement Join OrderByElement OrderByElement$NullOrdering ExceptOp IntersectOp LateralSubSelect MinusOp ParenthesedFromItem ParenthesedSelect PlainSelect Select SelectItem SetOperation SetOperationList TableFunction UnionOp Values WithItem]))
 
 (defn ident
   "postgres folds unquoted identifiers to lower case"
@@ -740,6 +740,20 @@
      :restart-identity (= "restart" (some-> identity str/lower-case))
      :cascade (= "cascade" (some-> cascade str/lower-case))}))
 
+(defn- table-function
+  "unnest in FROM reads like a LATERAL subquery over the set returning function;
+  a single column takes the table alias as its name"
+  [^TableFunction fi {:keys [alias columns] :as named}]
+  (let [[_ fname args :as f] (expr (.getFunction fi))
+        ordinality (= "ordinality" (some-> (.getWithClause fi) str/lower-case))]
+    (when-not (and (= :fn (first f)) (= "unnest" fname))
+      (err/unsupported "FROM item: %s" fi))
+    (assoc named
+           :alias (or alias "unnest")
+           :columns (or columns (when (and alias (= 1 (count args))) [alias]))
+           :lateral true
+           :subquery {:srf {:args args :ordinality ordinality}})))
+
 (defn- from-item
   [^net.sf.jsqlparser.statement.select.FromItem fi]
   (when fi
@@ -750,6 +764,7 @@
       (cond
         (instance? Table fi) (assoc named :table (table-name fi))
         (instance? LateralSubSelect fi) (assoc named :subquery (query (.getSelect ^ParenthesedSelect fi)) :lateral true)
+        (instance? TableFunction fi) (table-function fi named)
         (instance? ParenthesedSelect fi) (assoc named :subquery (query (.getSelect ^ParenthesedSelect fi)))
         (and (instance? ParenthesedFromItem fi)
              (empty? (.getJoins ^ParenthesedFromItem fi))

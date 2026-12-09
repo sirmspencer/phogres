@@ -140,7 +140,7 @@
   #{"row_number" "rank" "dense_rank" "percent_rank" "cume_dist" "ntile" "lag" "lead" "first_value" "last_value" "nth_value"})
 
 (def ^:private aggregate-names
-  (into #{"count" "sum" "avg" "min" "max" "bool_and" "bool_or" "every" "string_agg"} #{"array_agg" "jsonb_agg" "jsonb_object_agg"}))
+  (into #{"count" "sum" "avg" "min" "max" "bool_and" "bool_or" "every" "string_agg"} #{"array_agg" "json_agg" "jsonb_agg" "json_object_agg" "jsonb_object_agg"}))
 
 (defn- runtime-type
   [{:keys [type]} v]
@@ -2611,6 +2611,26 @@
                               (json/from-data (cond->> (mapv #(json-scalar ((:f x) % ctx)) rows)
                                                 (= flag :distinct) (distinct-by json/normalize)))))
                        :type :jsonb})
+      ;; json keeps each value's own text, joined the way postgres writes it
+      "json_agg" (do (arity 1)
+                     {:f (fn [rows ctx]
+                           (when (seq rows)
+                             (let [vs (cond->> (mapv #((:f x) % ctx) rows)
+                                        (= flag :distinct) (distinct-by index-key))]
+                               (json/json-value (str "[" (str/join ", " (map json-text vs)) "]")))))
+                      :type :json})
+      "json_object_agg" (do (arity 2)
+                            {:f (fn [rows ctx]
+                                  (when (seq rows)
+                                    (json/json-value
+                                     (str "{ "
+                                          (str/join ", " (map (fn [r]
+                                                                (let [k ((:f x) r ctx)]
+                                                                  (when (nil? k) (err/throw! "22004" "field name must not be null"))
+                                                                  (str (json/data->text (types/text-form k)) " : " (json-text ((:f sep) r ctx)))))
+                                                              rows))
+                                          " }"))))
+                             :type :json})
       "jsonb_object_agg" (do (arity 2)
                              {:f (fn [rows ctx]
                                    (when (seq rows)
@@ -2961,7 +2981,7 @@
            :scope scope'
            :star (if (seq using)
                    (-> merged (into (remove (set left-cols) star)) (into (remove (set right-cols) right)))
-                   (into star right))
+                   (if (:hidden item) star (into star right)))
            :width (+ width (:width source))
            :aliases (cond-> aliases alias (conj alias))
            :sources (conj (:sources acc) source)
@@ -3705,16 +3725,75 @@
   (let [types (mapv :type outs)]
     (mapv (fn [fs ts] (conform-row (mapv #(% [] ctx) fs) ts types)) values row-types)))
 
+(defn- plan-srf
+  "unnest over one or more arrays, zipped to the longest. outer columns resolve
+  through the enclosing LATERAL scope"
+  [{:keys [args ordinality]}]
+  (let [xs (mapv #(compile-expr [] %) args)]
+    (doseq [{t :type} xs]
+      (when-not (or (types/array-elem t) (#{:dynamic :unknown} t))
+        (err/throw! "42883" "function unnest(%s) does not exist" (types/type-name t))))
+    {:srf {:fs (mapv :f xs) :ordinality ordinality}
+     :outs (cond-> (mapv (fn [{t :type}] {:label "unnest" :table nil :type (or (types/array-elem t) :dynamic)}) xs)
+             ordinality (conj {:label "ordinality" :table nil :type :int8}))}))
+
+(defn- run-srf
+  [{{:keys [fs ordinality]} :srf} ctx]
+  (let [elems (mapv #(if-let [a (% [] ctx)] (vec (flatten a)) []) fs)
+        n (reduce max 0 (map count elems))]
+    (mapv (fn [i] (cond-> (mapv #(get % i) elems) ordinality (conj (long (inc i)))))
+          (range n))))
+
+(defn- srf-call?
+  [ast]
+  (and (vector? ast) (= :fn (first ast)) (= "unnest" (second ast))))
+
+(defn- lift-srfs
+  "a select list calling unnest reads like a LATERAL join to the zipped arrays,
+  so each source row repeats once per element"
+  [{:keys [items from joins] :as q}]
+  (let [calls (volatile! [])
+        lift (fn lift [ast]
+               (cond
+                 (srf-call? ast) (let [[_ _ args] ast]
+                                   (when-not (= 1 (count args))
+                                     (err/throw! "42883" "function unnest(%s) does not exist" (str/join ", " (repeat (count args) "anyarray"))))
+                                   (vswap! calls conj (first args))
+                                   [:col "__srf" (str "srf_" (dec (count @calls)))])
+                 (map? ast) ast
+                 (vector? ast) (mapv lift ast)
+                 :else ast))
+        label (fn [ast] (loop [a ast] (cond (srf-call? a) "unnest" (and (vector? a) (= :cast (first a))) (recur (second a)) :else nil)))
+        items (mapv (fn [{:keys [expr alias] :as item}]
+                      (if (= :expr (:kind item))
+                        (let [lifted (lift expr)]
+                          (assoc item :expr lifted :alias (or alias (when (not= lifted expr) (label expr)))))
+                        item))
+                    items)]
+    (if (empty? @calls)
+      q
+      (do
+        (when (or (seq (:group-by q)) (:having q) (some #(contains-aggregate? (:expr %)) items) (some #(contains-window? (:expr %)) items))
+          (err/unsupported "set returning functions with aggregates or window functions"))
+        ;; hidden keeps the lifted columns out of *
+        (let [item {:alias "__srf" :columns (mapv #(str "srf_" %) (range (count @calls))) :lateral true :hidden true
+                    :subquery {:srf {:args @calls :ordinality false}}}]
+          (if from
+            (assoc q :items items :joins (conj (vec joins) {:kind :cross :item item}))
+            (assoc q :items items :from item)))))))
+
 (defn- plan-query
   [db q]
   (with-ctes db q #(cond
+                     (:srf q) (plan-srf (:srf q))
                      (:set-op q) (plan-set db q)
                      (:values q) (plan-values db q)
-                     :else (plan-select db q))))
+                     :else (plan-select db (lift-srfs q)))))
 
 (defn- run-query
   [db plan ctx]
   (cond
+    (:srf plan) (run-srf plan ctx)
     (:set-op plan) (run-set db plan ctx)
     (:values plan) (run-values plan ctx)
     :else (run-select db plan ctx)))
@@ -4463,7 +4542,7 @@
   [db stmt ctx]
   ;; ctx stays at 8 keys or fewer, with :outer, so it remains an array map: correlated
   ;; subqueries assoc into it once per outer row
-  (let [ctx {:params (:params ctx)
+  (let [ctx {:params (update-vals (:params ctx) types/stored-param)
              ;; parameters sent untyped (setObject with Types.OTHER) act like literals
              :param-types (merge (update-vals (:params ctx) types/value-type) (:untyped ctx))
              :now (:now ctx)

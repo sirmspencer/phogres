@@ -1532,3 +1532,159 @@
     ["insert into bl values (1, 'a\n\n\nb')"]
     ["with x as (\n\n\n  select id, note\n\n\n  from bl\n)\n\n\nselect id, note,\n\n\n'c\n\n\nd' as lit\nfrom x\n\n\nwhere id = ?" 1]
     ["select $$p\n\n\nq$$ as dollar"]]))
+
+(deftest parameter-metadata
+  (same
+   (fn [con]
+     (jdbc/execute! con ["create table pm (id uuid primary key, t timestamp, s text, n int, b bigint, j jsonb, d date, tz timestamptz, v varchar(10), f float8, ok bool, num numeric, ids uuid[])"])
+     (vec (for [sql ["insert into pm (id, t, n) values (?, ?, ?)"
+                     "insert into pm values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     "select * from pm p where p.id = ? and t > ? and s in (?, ?) and ? = n and id = any(?) and s like ? limit ? offset ?"
+                     "update pm set t = ?, s = upper(?) where id = ? and b between ? and ?"
+                     "select ?, ?::int, ? || 'x', n + ?, coalesce(s, ?) from pm"
+                     "insert into pm (id) values (?) on conflict (id) do update set j = ?"
+                     "select 1 from pm where (id, n) = (?, ?) and id in (select id from pm where s = ?)"
+                     "select 1 from pm where ok = ? and num > ? and ids @> ? and j @> ? and ? = any(ids)"
+                     "with x as (select ? as a) select * from x"
+                     "insert into pm (id, s) select ?, ?"
+                     "delete from pm where id = ? returning id"
+                     "select 1 from pm where coalesce(id, id) = ? and nullif(n, b) = ? and greatest(f, ?) > 0"
+                     "select 1 from pm where case when ok then id end = ? and case n when ? then s else ? end = 'x'"
+                     "select 1 from pm where id is distinct from ? and t is not distinct from ?"
+                     "select 1"]]
+            (with-open [ps (.prepareStatement ^java.sql.Connection con sql)]
+              (let [m (.getParameterMetaData ps)]
+                (mapv #(vector (.getParameterTypeName m %) (.getParameterType m %) (.getParameterClassName m %))
+                      (range 1 (inc (.getParameterCount m)))))))))))
+
+(deftest written-datetime-input
+  (same-steps
+   [["select 'Tue Dec 31 19:00:00 EST 2019'::timestamp::text as a, 'Tue Dec 31 19:00:00 EST 2019'::timestamptz::text as b, 'Tue Dec 31 19:00:00 EST 2019'::date::text as c"]
+    ["select 'Wed Jan 01 00:00:00 UTC 2020'::timestamptz::text as a, 'Tue Dec 31 16:00:00.25 2019 PST'::timestamptz::text as b, 'Dec 31 19:05 2019'::timestamp::text as c"]
+    ["select '2019-12-31 23:00:00+00'::date::text as a"]
+    ["select 'Tue Dec 31 19:00:00 XYZ 2019'::timestamp"]
+    ["select 'Tue Foo 31 19:00:00 2019'::timestamp"]]))
+
+(deftest java-util-date-parameters
+  (same
+   (fn [con]
+     (jdbc/execute! con ["create table jd (t timestamp, tz timestamptz, d date)"])
+     (let [d #inst "2020-01-01T00:00:00.000Z"
+           run (fn [t]
+                 (try
+                   (with-open [ps (.prepareStatement ^java.sql.Connection con "insert into jd values (?, ?, ?)")]
+                     (dotimes [i 3] (.setObject ps (inc i) d (int t)))
+                     (.executeUpdate ps))
+                   (catch java.sql.SQLException e (.getSQLState e))))]
+       [(mapv run [java.sql.Types/TIMESTAMP java.sql.Types/OTHER java.sql.Types/TIMESTAMP_WITH_TIMEZONE java.sql.Types/VARCHAR])
+        (q con ["select t::text, tz::text, d::text from jd order by 1"])
+        (with-open [ps (.prepareStatement ^java.sql.Connection con "select ?::text, ?::date::text")]
+          (.setObject ps 1 d (int java.sql.Types/VARCHAR))
+          (.setObject ps 2 d (int java.sql.Types/DATE))
+          (with-open [rs (.executeQuery ps)] (.next rs) [(.getString rs 1) (.getString rs 2)]))]))))
+
+(deftest unnest-arrays
+  (same-steps
+   [["create table un (id int primary key, tags text[], ids uuid[])"]
+    ["insert into un values (1, array['a', 'b'], array['00000000-0000-0000-0000-000000000001'::uuid]), (2, '{}', null), (3, array['c'], array['00000000-0000-0000-0000-000000000002'::uuid, '00000000-0000-0000-0000-000000000003'::uuid])"]
+    ["select * from unnest(array[3, 1, 2])"]
+    ["select u.id from unnest('{00000000-0000-0000-0000-000000000002,00000000-0000-0000-0000-000000000003}'::uuid[]) as u(id) order by 1"]
+    ["select x from unnest(array[1, 2]) as x"]
+    ["select * from unnest(array[1, 2]) with ordinality as t(x, n)"]
+    ["select * from unnest(array[1, 2, 3], array['a', 'b']) as t(a, b)"]
+    ["select un.id, t from un, unnest(un.tags) t order by 1, 2"]
+    ["select un.id, t.v from un left join lateral unnest(un.ids) as t(v) on true order by 1, 2"]
+    ["select unnest(array[1, 2]) as n"]
+    ["select unnest(array[1, 2])"]
+    ["select id, unnest(tags) from un order by 1, 2"]
+    ["select id, unnest(tags), unnest(array[10, 20, 30]) from un where id = 1"]
+    ["select id from un where id in (select unnest(array[1, 3])) order by 1"]
+    ["select count(*) from un where 'b' = any(select unnest(tags))"]
+    ["select * from unnest(array[[1, 2], [3, 4]])"]
+    ["select unnest(null::int[])"]
+    ["select distinct unnest(tags) as t from un order by t"]
+    ["select * from unnest(1)"]
+    ["select ids from un join unnest(array[1, 3]) as k(id) using (id) order by 1"]]))
+
+(deftest bytea-columns
+  (let [b #(byte-array (map unchecked-byte %))]
+    (same-steps
+     [["create table by (id int primary key, data bytea unique, note text)"]
+      ["insert into by values (1, ?, 'a'), (2, ?, 'b'), (3, ?, 'c'), (4, ?, 'd')" (b [1 2 255]) (b [0]) (b []) nil]
+      ["select * from by order by id"]
+      ["select id from by where data = ?" (b [1 2 255])]
+      ["select id from by where data > ? order by data" (b [0])]
+      ["select id, data::text from by order by data nulls first"]
+      ["select data, count(*) from by group by data order by data"]
+      ["insert into by values (5, ?, 'e')" (b [0])]
+      ["insert into by values (5, ?, 'e') on conflict (data) do update set note = 'dup' returning id, data, note" (b [0])]
+      ["select a.id, b.id from by a join by b on a.data = b.data order by 1"]
+      ["update by set data = ? where id = 3 returning data" (b [7 8])]
+      ["select id from by where data in (?, ?) order by 1" (b [7 8]) (b [1 2 255])]
+      ["select array_agg(data order by id) from by where data is not null"]])
+    (same
+     (fn [con]
+       (with-open [ps (.prepareStatement ^java.sql.Connection con "select ?::bytea as a, 'x'::text as t")]
+         (.setBytes ps 1 (b [222 173 190 239]))
+         (with-open [rs (.executeQuery ps)]
+           (.next rs)
+           (let [m (.getMetaData rs)
+                 pm (.getParameterMetaData ps)]
+             [(vec (.getBytes rs 1)) (vec (.getBytes rs "t")) (.getString rs 1) (vec ^bytes (.getObject rs 1))
+              [(.getColumnType m 1) (.getColumnTypeName m 1) (.getColumnClassName m 1)]
+              [(.getParameterType pm 1) (.getParameterTypeName pm 1) (.getParameterClassName pm 1)]])))))))
+
+(deftest java-time-parameters
+  (let [odt (java.time.OffsetDateTime/parse "2020-01-01T00:00:00Z")
+        ldt (java.time.LocalDateTime/parse "2020-01-01T00:00:00")]
+    (same-steps
+     [["create table jt (id int, tz timestamptz, t timestamp, d date)"]
+      ["insert into jt values (1, ?, ?, ?)" odt ldt (java.time.LocalDate/parse "2020-01-01")]
+      ["select id from jt where tz = ? and tz <= ? and t = ? and d = ?" odt odt ldt (java.time.LocalDate/parse "2020-01-01")]
+      ["select tz::text, t::text, d::text from jt"]
+      ["select id from jt where tz = ?" (java.time.Instant/parse "2020-01-01T00:00:00Z")]
+      ["select id from jt where tz = ?" (java.time.ZonedDateTime/parse "2020-01-01T00:00:00Z[UTC]")]])))
+
+(deftest json-aggregates
+  (same-steps
+   [["create table ja (g text, r text, v int)"]
+    ["insert into ja values ('a', 'z', 1), ('a', 'y', 2), ('b', 'x', 3), ('b', null, null)"]
+    ["select g, json_agg(json_build_object('r', r, 'v', v) order by r) as c from ja group by g order by g"]
+    ["select g, json_agg(v order by r desc)::text from ja group by g order by g"]
+    ["select json_agg(distinct g)::text from ja"]
+    ["select json_object_agg(r, v order by v)::text from ja where r is not null"]
+    ["select json_object_agg(r, v)::text from ja"]
+    ["select json_agg(v)::text from ja where false"]
+    ["select g, json_agg(v)::text from ja group by g having count(*) > 1 order by g"]]))
+
+(deftest arrays-are-pgjdbc-arrays
+  (same
+   (fn [con]
+     (let [^java.sql.Connection con con
+           created (.createArrayOf con "text" (object-array ["a" "b"]))]
+       (with-open [ps (.prepareStatement con "select array_agg(x order by x), cardinality(?) from (values (2), (1)) v(x)")]
+         (.setArray ps 1 created)
+         (with-open [rs (.executeQuery ps)]
+           (.next rs)
+           (let [a (.getObject rs 1)]
+             [(instance? org.postgresql.jdbc.PgArray a) (instance? org.postgresql.jdbc.PgArray created)
+              (vec (.getArray ^java.sql.Array a)) (.getBaseTypeName ^java.sql.Array a) (str a) (.getInt rs 2)])))))))
+
+(deftest threads-sharing-a-transaction-connection
+  ;; pgjdbc runs one statement at a time per connection, so no update is lost
+  (same
+   (fn [con]
+     (let [^java.sql.Connection con con
+           rows 400
+           threads 8]
+       (jdbc/execute! con ["create table event (id int primary key, published boolean)"])
+       (doseq [id (range 1 (inc rows))]
+         (jdbc/execute! con ["insert into event values (?, false)" id]))
+       (.setAutoCommit con false)
+       (->> (range threads)
+            (mapv (fn [t]
+                    (future
+                      (doseq [id (range (inc t) (inc rows) threads)]
+                        (jdbc/execute! con ["update event set published = true where id = ?" id])))))
+            (run! deref))
+       (jdbc/execute-one! con ["select count(*) filter (where published) as published from event"])))))

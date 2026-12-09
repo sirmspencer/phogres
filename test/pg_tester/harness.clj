@@ -4,8 +4,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [is]]
             [next.jdbc :as jdbc]
-            [next.jdbc.result-set :as rs]
-            [pg-tester.core :as pg])
+            [next.jdbc.result-set :as rs])
   (:import [java.sql SQLException]))
 
 (def pg-spec
@@ -69,8 +68,7 @@
 
 (def impls
   "the pg-tester implementations every comparison runs against"
-  [["clojure" pg/datasource]
-   ["java" #(pgtester.PgTester/dataSource)]])
+  [["java" #(pgtester.PgTester/dataSource)]])
 
 (defn with-fake
   "runs (f con) against a fresh database of the given implementation"
@@ -86,6 +84,8 @@
     (vector? v) (mapv describe v)
     (keyword? v) v
     (nil? v) nil
+    ;; byte arrays compare by identity, so compare contents
+    (bytes? v) ["bytes" (vec v)]
     ;; pgjdbc's PgArray and pg-tester's array differ in class, so compare contents
     (instance? java.sql.Array v) ["Array" (.getBaseTypeName ^java.sql.Array v)
                                   (describe (vec (map #(if (and (some? %) (.isArray (class %))) (vec %) %)

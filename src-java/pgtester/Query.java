@@ -720,6 +720,27 @@ final class Query {
     static List<Object[]> run(Db db, Plan p, Ctx c) {
         if (p instanceof SelectPlan s) return runSelect(db, s, c);
         if (p instanceof SetPlan s) return runSet(db, s, c);
+        if (p instanceof SrfPlan s) return runSrf(s, c);
         return runValues((ValuesPlan) p, c);
+    }
+
+    static List<Object[]> runSrf(SrfPlan p, Ctx c) {
+        List<List<Object>> elems = new ArrayList<>();
+        int n = 0;
+        for (Ex f : p.fs) {
+            Object a = f.ev(Ctx.NO_ROW, c);
+            List<Object> l = a == null ? List.of() : Values.flatten((List<?>) a);
+            elems.add(l);
+            n = Math.max(n, l.size());
+        }
+        int width = p.fs.length + (p.ordinality ? 1 : 0);
+        List<Object[]> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            Object[] row = new Object[width];
+            for (int j = 0; j < p.fs.length; j++) { List<Object> l = elems.get(j); row[j] = i < l.size() ? l.get(i) : null; }
+            if (p.ordinality) row[p.fs.length] = (long) (i + 1);
+            out.add(row);
+        }
+        return out;
     }
 }

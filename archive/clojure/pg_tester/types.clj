@@ -9,7 +9,7 @@
             [pg-tester.textsearch :as ts])
   (:import [java.math BigDecimal RoundingMode]
            [java.sql Timestamp Types]
-           [java.time Instant LocalDate LocalDateTime OffsetDateTime ZonedDateTime ZoneId]
+           [java.time Instant LocalDate LocalDateTime OffsetDateTime ZonedDateTime ZoneId ZoneOffset]
            [java.time.format DateTimeParseException]
            [java.time.temporal ChronoUnit]
            [java.util UUID]))
@@ -33,6 +33,7 @@
    "date" :date
    "json" :json "jsonb" :jsonb
    "tsvector" :tsvector "tsquery" :tsquery
+   "bytea" :bytea
    "interval" :interval})
 
 (def serial-names #{"smallserial" "serial2" "serial" "serial4" "bigserial" "serial8"})
@@ -56,7 +57,27 @@
    :jsonb ["jsonb" Types/OTHER "org.postgresql.util.PGobject" "jsonb" :json]
    :interval ["interval" Types/OTHER "org.postgresql.util.PGInterval" "interval" :interval]
    :tsvector ["tsvector" Types/OTHER "org.postgresql.util.PGobject" "tsvector" :tsvector]
-   :tsquery ["tsquery" Types/OTHER "org.postgresql.util.PGobject" "tsquery" :tsquery]})
+   :tsquery ["tsquery" Types/OTHER "org.postgresql.util.PGobject" "tsquery" :tsquery]
+   :bytea ["bytea" Types/BINARY "[B" "bytea" :bytea]})
+
+(deftype Bytes [^bytes data]
+  Object
+  (equals [_ o] (and (instance? Bytes o) (java.util.Arrays/equals data ^bytes (.-data ^Bytes o))))
+  (hashCode [_] (java.util.Arrays/hashCode data))
+  ;; postgres's default hex output
+  (toString [_] (str "\\x" (.formatHex (java.util.HexFormat/of) data)))
+  Comparable
+  (compareTo [_ o] (java.util.Arrays/compareUnsigned data ^bytes (.-data ^Bytes o))))
+
+(defn bytes-value
+  "a stored bytea value holding a copy of the array"
+  [^bytes b]
+  (Bytes. (aclone b)))
+
+(defn bytes-of
+  "a copy of a stored bytea value's bytes"
+  ^bytes [^Bytes v]
+  (aclone ^bytes (.-data v)))
 
 (def ^:dynamic *enums*
   "enum types of the db being executed against, name -> {:labels [...] :positions {label i}}"
@@ -125,6 +146,7 @@
     (interval/interval? v) :interval
     (ts/tsvector? v) :tsvector
     (ts/tsquery? v) :tsquery
+    (instance? Bytes v) :bytea
     ;; arrays arrive as vectors; an array of only nulls is sent as text[]
     (vector? v) (array-of (or (some #(when (some? %) (value-type %)) (flatten v)) :text))
     :else (err/throw! "07006"
@@ -140,7 +162,9 @@
 
 (defn- invalid
   [t v]
-  (err/throw! "22P02" "invalid input syntax for type %s: \"%s\"" (type-name t) v))
+  ;; date and time input errors have their own sqlstate
+  (err/throw! (if (#{:timestamp :timestamptz :date} t) "22007" "22P02")
+              "invalid input syntax for type %s: \"%s\"" (type-name t) v))
 
 (defn- mismatch
   [t v]
@@ -238,13 +262,40 @@
     ts
     (Timestamp/from (.truncatedTo (.plusNanos (.toInstant ts) 500) ChronoUnit/MICROS))))
 
+(def ^:private zone-abbreviations
+  {"utc" 0 "ut" 0 "gmt" 0 "z" 0 "est" -5 "edt" -4 "cst" -6 "cdt" -5 "mst" -7 "mdt" -6 "pst" -8 "pdt" -7})
+
+(def ^:private months
+  {"jan" 1 "feb" 2 "mar" 3 "apr" 4 "may" 5 "jun" 6 "jul" 7 "aug" 8 "sep" 9 "oct" 10 "nov" 11 "dec" 12})
+
+(defn- parse-written-datetime
+  "text in the form java.util.Date.toString and postgres's Postgres DateStyle print:
+  [Dow] Mon DD HH:MM[:SS[.fff]] [zone] YYYY [zone]"
+  [^String s]
+  (when-let [[_ mon day h m sec frac zone1 year zone2]
+             (re-matches #"(?i)(?:[a-z]{3}[a-z]*,?\s+)?([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?\s+(?:([a-z]+)\s+)?(\d{4})(?:\s+([a-z]+))?"
+                         (str/trim s))]
+    (let [month (months (str/lower-case mon))
+          zone (or zone1 zone2)
+          offset (when zone (zone-abbreviations (str/lower-case zone)))
+          nanos (if frac (Long/parseLong (subs (str frac "00000000") 0 9)) 0)]
+      (when (and month (or (nil? zone) offset) (not (and zone1 zone2)))
+        (try
+          (let [local (LocalDateTime/of (parse-long year) (int month) (parse-long day) (parse-long h) (parse-long m)
+                                        (if sec (parse-long sec) 0) (int nanos))]
+            (if offset
+              (OffsetDateTime/of local (ZoneOffset/ofHours offset))
+              local))
+          (catch java.time.DateTimeException _ nil))))))
+
 (defn- parse-datetime
   "parses postgres style timestamp text into a LocalDateTime, OffsetDateTime or LocalDate"
   [t ^String s]
   (let [s (-> (str/trim s)
               (str/replace-first #"^(\d{4}-\d{2}-\d{2}) " "$1T")
               (str/replace #"(T[\d:.]+[+-]\d{2})$" "$1:00"))]
-    (or (try (OffsetDateTime/parse s) (catch DateTimeParseException _ nil))
+    (or (parse-written-datetime s)
+        (try (OffsetDateTime/parse s) (catch DateTimeParseException _ nil))
         (try (LocalDateTime/parse s) (catch DateTimeParseException _ nil))
         (try (LocalDate/parse s) (catch DateTimeParseException _ nil))
         (invalid t s))))
@@ -267,7 +318,11 @@
 
 (defn- ->date
   [v]
-  (let [v (if (string? v) (parse-datetime :date v) v)]
+  ;; date input ignores a written time zone
+  (let [v (if (string? v)
+            (let [p (parse-datetime :date v)]
+              (if (instance? OffsetDateTime p) (.toLocalDate ^OffsetDateTime p) p))
+            v)]
     (cond
       (instance? java.sql.Date v) v
       (instance? LocalDate v) (java.sql.Date/valueOf ^LocalDate v)
@@ -417,6 +472,7 @@
       :uuid (->uuid v)
       (:timestamp :timestamptz) (->timestamp t v)
       :date (->date v)
+      :bytea (if (instance? Bytes v) v (mismatch t v))
       :unknown v
       (cond
         (array-elem t) (->array t v args)
@@ -427,6 +483,14 @@
                           v
                           (err/throw! "22P02" "invalid input value for enum %s: \"%s\"" (names/display n) v)))
         :else (err/throw! "42704" "type \"%s\" does not exist" (name t))))))
+
+(defn stored-param
+  "a java.time parameter in the form stored values take; its type comes from the
+  original value, so an OffsetDateTime stays timestamptz"
+  [v]
+  (if (or (instance? LocalDateTime v) (instance? OffsetDateTime v) (instance? LocalDate v))
+    (coerce v (value-type v) nil)
+    v))
 
 (defn regclass-name
   "the relation a regclass text names, schema.name when it has a schema. unquoted

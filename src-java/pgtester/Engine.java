@@ -1655,10 +1655,17 @@ public final class Engine {
     /** a new execution context. params are 1-based; untyped marks parameters sent without a type */
     public static Ctx context(Object[] params, Map<Integer, Type> untyped, Object now, Object returnKeys, Session session) {
         Ctx c = new Ctx();
-        c.params = params;
         Map<Integer, Type> pt = new HashMap<>();
         // parameters sent untyped (setObject with Types.OTHER) act like literals
         for (int i = 1; i < params.length; i++) pt.put(i, Values.valueType(params[i]));
+        // java.time parameters take the stored form; their types come from the original values
+        Object[] stored = params.clone();
+        for (int i = 1; i < stored.length; i++) {
+            Object v = stored[i];
+            if (v instanceof java.time.LocalDateTime || v instanceof java.time.OffsetDateTime || v instanceof java.time.LocalDate)
+                stored[i] = Values.coerce(v, pt.get(i), null);
+        }
+        c.params = stored;
         if (untyped != null) pt.putAll(untyped);
         c.paramTypes = pt;
         c.now = now;

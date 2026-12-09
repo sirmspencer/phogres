@@ -2,14 +2,11 @@
   "pg-tester behavior that does not need a comparison against postgres"
   (:require [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
-            [next.jdbc.result-set :as rs]
-            [pg-tester.core :as pg])
+            [next.jdbc.result-set :as rs])
   (:import [pgtester PgTester]))
 
 (def impls
-  [{:name "clojure" :datasource pg/datasource :prefix "jdbc:pg-tester"
-    :reset pg/reset-db! :drop-db pg/drop-db!}
-   {:name "java" :datasource #(PgTester/dataSource) :prefix PgTester/URL_PREFIX
+  [{:name "java" :datasource #(PgTester/dataSource) :prefix PgTester/URL_PREFIX
     :reset #(PgTester/resetDb %) :drop-db #(PgTester/dropDb %)}])
 
 (defmacro each-impl

@@ -5,6 +5,7 @@ import java.math.BigInteger;
 import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -66,13 +67,13 @@ public final class PgTester {
 
     // urls
 
-    public static final String URL_PREFIX = "jdbc:pg-tester-java";
+    public static final String URL_PREFIX = "jdbc:pg-tester";
 
     static boolean acceptsUrl(String url) {
         return url != null && (url.equals(URL_PREFIX) || url.startsWith(URL_PREFIX + ":"));
     }
 
-    /** jdbc:pg-tester-java:<name>[?...] names a shared database; jdbc:pg-tester-java: alone is a fresh one */
+    /** jdbc:pg-tester:<name>[?...] names a shared database; jdbc:pg-tester: alone is a fresh one */
     static Database urlDb(String url) {
         if (!acceptsUrl(url)) return null;
         String name = url.substring(URL_PREFIX.length()).replaceFirst("^:", "").replaceFirst("\\?.*$", "");
@@ -153,10 +154,11 @@ public final class PgTester {
     /** the object getObject returns for a stored value of type t */
     static Object jdbcObject(Type t, Object v) {
         if (v == null) return null;
-        if (t.isArray()) return new PgArray(t.elem, (List<Object>) v);
+        if (t.isArray()) return PgArray.of(t.elem, (List<Object>) v);
         if (t == Type.JSON || t == Type.JSONB) return pgObject(t, ((Json) v).text());
         if (t == Type.INTERVAL) return pgInterval((Interval) v);
         if (t == Type.TSVECTOR || t == Type.TSQUERY) return pgObject(t, v.toString());
+        if (t == Type.BYTEA) return ((Bytes) v).bytes();
         return v;
     }
 
@@ -182,6 +184,11 @@ public final class PgTester {
             for (Object x : (Object[]) a.getArray()) vs.add(paramValue(x));
             return Values.coerce(vs, Type.arrayOf(elem), null);
         }
+        if (v instanceof byte[] b) return Bytes.of(b);
+        // pgjdbc can't send these without an explicit type
+        if (v instanceof java.time.Instant || v instanceof java.time.ZonedDateTime)
+            throw new SQLException("Can't infer the SQL type to use for an instance of " + v.getClass().getName()
+                + ". Use setObject() with an explicit Types value to specify the type to use.", "07006");
         if (v.getClass().isArray()) {
             List<Object> vs = new ArrayList<>();
             int n = java.lang.reflect.Array.getLength(v);
@@ -202,6 +209,21 @@ public final class PgTester {
 
         PgArray(Type elem, List<Object> values) { this.elem = elem; this.values = values; }
 
+        /** whether pgjdbc is on the classpath, so arrays can be pgjdbc PgArray instances */
+        static final boolean PGJDBC = classExists("org.postgresql.jdbc.PgArray");
+
+        private static boolean classExists(String name) {
+            try { Class.forName(name, false, PgArray.class.getClassLoader()); return true; } catch (ClassNotFoundException | LinkageError e) { return false; }
+        }
+
+        /** the array getObject and createArrayOf return: a pgjdbc PgArray when pgjdbc is
+         *  present, as code written against pgjdbc expects */
+        static java.sql.Array of(Type elem, List<Object> values) {
+            PgArray a = new PgArray(elem, values);
+            if (!PGJDBC) return a;
+            try { return new PgjdbcArray(a); } catch (SQLException e) { throw new RuntimeException(e); }
+        }
+
         Object javaArray(List<?> vs) {
             boolean nested = false;
             for (Object v : vs) if (v instanceof List) nested = true;
@@ -210,7 +232,7 @@ public final class PgTester {
             Object[] a = (Object[]) java.lang.reflect.Array.newInstance(cls, vs.size());
             for (int i = 0; i < a.length; i++) {
                 Object v = vs.get(i);
-                a[i] = v instanceof List<?> l ? javaArray(l) : v;
+                a[i] = v instanceof List<?> l ? javaArray(l) : v instanceof Bytes b ? b.bytes() : v;
             }
             return a;
         }
@@ -296,7 +318,7 @@ public final class PgTester {
             // arrays, json and intervals convert to the objects pgjdbc returns
             for (int i = 0; i < width; i++) {
                 Type t = r.types.get(i);
-                converted[i] = t == Type.JSON || t == Type.JSONB || t == Type.INTERVAL || t == Type.TSVECTOR || t == Type.TSQUERY || t.isArray();
+                converted[i] = t == Type.JSON || t == Type.JSONB || t == Type.INTERVAL || t == Type.TSVECTOR || t == Type.TSQUERY || t == Type.BYTEA || t.isArray();
             }
         }
 
@@ -365,6 +387,14 @@ public final class PgTester {
         public <T> T getObject(String l, Class<T> cls) throws SQLException { return (T) convertTo(object(col(l)), cls); }
         public String getString(int i) throws SQLException { return text(i); }
         public String getString(String l) throws SQLException { return text(col(l)); }
+        /** bytea bytes; other types give their text's bytes, as pgjdbc does */
+        public byte[] getBytes(int i) throws SQLException {
+            Object v = value(i);
+            if (v == null) return null;
+            if (v instanceof Bytes b) return b.bytes();
+            return text(i).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+        public byte[] getBytes(String l) throws SQLException { return getBytes(col(l)); }
         public java.sql.Array getArray(int i) throws SQLException { return (java.sql.Array) object(i); }
         public java.sql.Array getArray(String l) throws SQLException { return (java.sql.Array) object(col(l)); }
         public int getInt(int i) throws SQLException { return num(value(i)).intValue(); }
@@ -442,13 +472,13 @@ public final class PgTester {
             session.txPath = null;
         }
 
-        void rollbackTx() {
+        synchronized void rollbackTx() {
             endSettings(true);
             endTx();
         }
 
         /** applies the transaction's changes on top of whatever committed since it began */
-        void commitTx() {
+        synchronized void commitTx() {
             boolean wasAborted = aborted;
             try {
                 synchronized (db.lock) {
@@ -481,14 +511,14 @@ public final class PgTester {
             throw SqlErr.of("3B001", "savepoint \"%s\" does not exist", name);
         }
 
-        void savepoint(String name) {
+        synchronized void savepoint(String name) {
             if (!inTransaction()) throw SqlErr.of("25P01", "SAVEPOINT can only be used in transaction blocks");
             if (aborted) throw SqlErr.of("25P02", "current transaction is aborted, commands ignored until end of transaction block");
             ensureTx();
             savepoints.add(new SavedPoint(name, tx, base, session.path, session.localPath));
         }
 
-        void rollbackTo(String name) {
+        synchronized void rollbackTo(String name) {
             if (!inTransaction()) throw SqlErr.of("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
             int i = savepointIndex(name);
             SavedPoint sp = savepoints.get(i);
@@ -500,7 +530,7 @@ public final class PgTester {
             aborted = false;
         }
 
-        void release(String name) {
+        synchronized void release(String name) {
             if (!inTransaction()) throw SqlErr.of("25P01", "RELEASE SAVEPOINT can only be used in transaction blocks");
             if (aborted) throw SqlErr.of("25P02", "current transaction is aborted, commands ignored until end of transaction block");
             int i = savepointIndex(name);
@@ -508,7 +538,7 @@ public final class PgTester {
         }
 
         /** transaction control written as sql */
-        void control(M stmt) {
+        synchronized void control(M stmt) {
             if (closed) throw SqlErr.of("08003", "This connection has been closed.");
             switch (stmt.s("op")) {
                 // begin inside a transaction only warns in postgres
@@ -523,8 +553,9 @@ public final class PgTester {
             }
         }
 
-        /** autocommit work applies to the shared db atomically; inside a transaction it applies to the working copy */
-        <T> T runWork(Work<T> work) {
+        /** autocommit work applies to the shared db atomically; inside a transaction it applies to the working copy.
+         *  synchronized like pgjdbc, which runs one statement at a time per connection, so threads sharing it lose no work */
+        synchronized <T> T runWork(Work<T> work) {
             if (closed) throw SqlErr.of("08003", "This connection has been closed.");
             if (autoCommit && !explicit) {
                 synchronized (db.lock) {
@@ -566,12 +597,12 @@ public final class PgTester {
             if (elem == null) throw new SQLException("Unable to find server array type for provided name " + typeName + ".", "42704");
             List<Object> vs = new ArrayList<>();
             for (Object e : elements) vs.add(paramValue(e));
-            try { return new PgArray(elem, (List<Object>) Values.coerce(vs, Type.arrayOf(elem), null)); }
+            try { return PgArray.of(elem, (List<Object>) Values.coerce(vs, Type.arrayOf(elem), null)); }
             catch (SqlErr e) { throw sql(e); }
         }
 
         public boolean getAutoCommit() { return autoCommit; }
-        public void setAutoCommit(boolean v) throws SQLException {
+        public synchronized void setAutoCommit(boolean v) throws SQLException {
             try { if (v && !autoCommit) commitTx(); } catch (SqlErr e) { throw sql(e); }
             autoCommit = v;
         }
@@ -596,7 +627,7 @@ public final class PgTester {
             checkSavepoints();
             try { release(savepointName(sp)); } catch (SqlErr e) { throw sql(e); }
         }
-        public void close() { endTx(); closed = true; }
+        public synchronized void close() { endTx(); closed = true; }
         public boolean isClosed() { return closed; }
         public boolean isValid(int t) { return !closed; }
         public int getTransactionIsolation() { return Connection.TRANSACTION_READ_COMMITTED; }
@@ -870,6 +901,25 @@ public final class PgTester {
         public ResultSet executeQuery(String s) throws SQLException { return query(parse(s)); }
         public int executeUpdate(String s) throws SQLException { return (int) runUpdate(parse(s)); }
         public ResultSet getResultSet() { return current.rs; }
+
+        /** describes parameters by the types postgres would infer for them */
+        @Override public ParameterMetaData getParameterMetaData() throws SQLException {
+            checkOpen();
+            List<Type> types;
+            if (prepared == null) types = List.of();
+            else {
+                List<String> saved = Names.PATH.get();
+                Names.PATH.set(conn.session.effectivePath());
+                try {
+                    types = Params.paramTypes(conn.tx != null ? conn.tx : conn.db.state, prepared);
+                } catch (SqlErr e) {
+                    throw sql(e);
+                } finally {
+                    Names.PATH.set(saved);
+                }
+            }
+            return new ParamMeta(types);
+        }
         public int getUpdateCount() { return (int) current.updateCount; }
         public long getLargeUpdateCount() { return current.updateCount; }
         public boolean getMoreResults() throws SQLException { return moreResults(); }
@@ -884,11 +934,27 @@ public final class PgTester {
         public int[] executeBatch() throws SQLException { return Arrays.stream(runBatch()).mapToInt(x -> (int) x).toArray(); }
         public long[] executeLargeBatch() throws SQLException { return runBatch(); }
         public void setObject(int i, Object v) throws SQLException { setParam(i, v); }
-        public void setObject(int i, Object v, int t) throws SQLException { if (t == Types.OTHER && v instanceof String) setOther(i, v); else setParam(i, v); }
+        public void setObject(int i, Object v, int t) throws SQLException {
+            // pgjdbc converts a java.util.Date by the target type: timestamps and dates
+            // bind as such, strings and OTHER send its toString text
+            if (v instanceof java.util.Date d && !(v instanceof java.sql.Timestamp) && !(v instanceof java.sql.Date) && !(v instanceof java.sql.Time)) {
+                long ms = d.getTime();
+                switch (t) {
+                    case Types.TIMESTAMP -> setParam(i, new java.sql.Timestamp(ms));
+                    case Types.DATE -> setParam(i, new java.sql.Date(ms));
+                    case Types.OTHER -> setOther(i, v);
+                    case Types.TIMESTAMP_WITH_TIMEZONE -> throw new SQLException("Cannot cast an instance of java.util.Date to type Types.TIMESTAMP_WITH_TIMEZONE", "07006");
+                    case Types.VARCHAR, Types.CHAR, Types.LONGVARCHAR -> setParam(i, v.toString());
+                    default -> setParam(i, v);
+                }
+            } else if (t == Types.OTHER && v instanceof String) setOther(i, v);
+            else setParam(i, v);
+        }
         public void setObject(int i, Object v, int t, int s) throws SQLException { setObject(i, v, t); }
         public void setNull(int i, int t) throws SQLException { setParam(i, null); }
         public void setNull(int i, int t, String n) throws SQLException { setParam(i, null); }
         public void setString(int i, String v) throws SQLException { setParam(i, v); }
+        public void setBytes(int i, byte[] v) throws SQLException { setParam(i, v); }
         public void setInt(int i, int v) throws SQLException { setParam(i, v); }
         public void setLong(int i, long v) throws SQLException { setParam(i, v); }
         public void setShort(int i, short v) throws SQLException { setParam(i, v); }
@@ -1098,6 +1164,33 @@ public final class PgTester {
         public void setLogWriter(java.io.PrintWriter w) {}
         public java.util.logging.Logger getParentLogger() throws SQLFeatureNotSupportedException { throw new SQLFeatureNotSupportedException(); }
         public <T> T unwrap(Class<T> iface) throws SQLException { return PgTester.unwrap(this, iface); }
+        public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
+    }
+
+    static final class ParamMeta implements ParameterMetaData {
+        final List<Type> types;
+
+        ParamMeta(List<Type> types) { this.types = types; }
+
+        Type type(int i) throws SQLException {
+            if (i < 1 || i > types.size())
+                throw new SQLException(String.format("The parameter index is out of range: %d, number of parameters: %d.", i, types.size()), "22023");
+            return types.get(i - 1);
+        }
+
+        public int getParameterCount() { return types.size(); }
+        public int getParameterType(int i) throws SQLException { return type(i).sqlType; }
+        public String getParameterTypeName(int i) throws SQLException { return type(i).udtName; }
+        public String getParameterClassName(int i) throws SQLException { return type(i).className; }
+        public int getParameterMode(int i) { return ParameterMetaData.parameterModeIn; }
+        public int isNullable(int i) { return ParameterMetaData.parameterNullableUnknown; }
+        public boolean isSigned(int i) throws SQLException { return "numeric".equals(type(i).category); }
+        public int getPrecision(int i) { return 0; }
+        public int getScale(int i) { return 0; }
+        public <T> T unwrap(Class<T> iface) throws SQLException {
+            if (iface.isInstance(this)) return iface.cast(this);
+            throw new SQLException("Cannot unwrap to " + iface.getName());
+        }
         public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
     }
 }

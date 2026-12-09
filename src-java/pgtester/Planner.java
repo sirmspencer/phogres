@@ -28,7 +28,7 @@ final class Planner {
     static final Set<String> WINDOW_ONLY = Set.of("row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead",
         "first_value", "last_value", "nth_value");
     static final Set<String> AGGREGATES = Set.of("count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg",
-        "array_agg", "jsonb_agg", "jsonb_object_agg");
+        "array_agg", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg");
 
     final Db db;
     final Map<Integer, Type> paramTypes;
@@ -1527,6 +1527,34 @@ final class Planner {
                     return Json.fromData(distinct ? distinctBy(Json::normalize, out) : out);
                 }, Type.JSONB);
             }
+            // json keeps each value's own text, joined the way postgres writes it
+            case "json_agg": {
+                arity.accept(1);
+                Ex xf = x.f;
+                return new Agg((rows, c) -> {
+                    if (rows.isEmpty()) return null;
+                    List<Object> vs = new ArrayList<>();
+                    for (Object[] r : rows) vs.add(xf.ev(r, c));
+                    if (distinct) vs = distinctBy(Values::indexKey, vs);
+                    List<String> parts = new ArrayList<>();
+                    for (Object v : vs) parts.add(Ops.jsonText(v));
+                    return Json.jsonValue("[" + String.join(", ", parts) + "]");
+                }, Type.JSON);
+            }
+            case "json_object_agg": {
+                arity.accept(2);
+                Ex xf = x.f, sf = sep.f;
+                return new Agg((rows, c) -> {
+                    if (rows.isEmpty()) return null;
+                    List<String> parts = new ArrayList<>();
+                    for (Object[] r : rows) {
+                        Object k = xf.ev(r, c);
+                        if (k == null) throw SqlErr.of("22004", "field name must not be null");
+                        parts.add(Json.dataText(Values.textForm(k)) + " : " + Ops.jsonText(sf.ev(r, c)));
+                    }
+                    return Json.jsonValue("{ " + String.join(", ", parts) + " }");
+                }, Type.JSON);
+            }
             case "jsonb_object_agg": {
                 arity.accept(2);
                 Ex xf = x.f, sf = sep.f;
@@ -1981,7 +2009,7 @@ final class Planner {
             out.star = star;
         } else {
             List<Entry> star = new ArrayList<>(acc.star);
-            star.addAll(right);
+            if (!item.b("hidden")) star.addAll(right);
             out.star = star;
         }
         out.width = acc.width + source.width;
@@ -2598,10 +2626,108 @@ final class Planner {
 
     Plan planQuery(M q) {
         return withCtes(q, () -> {
+            if (q.has("srf")) return planSrf(q.m("srf"));
             if (q.has("set-op")) return planSet(q);
             if (q.has("values")) return planValues(q);
-            return planSelect(q);
+            return planSelect(liftSrfs(q));
         });
+    }
+
+    /** unnest over one or more arrays, zipped to the longest. outer columns resolve
+     *  through the enclosing LATERAL scope */
+    SrfPlan planSrf(M srf) {
+        List<Node> args = srf.l("args");
+        SrfPlan p = new SrfPlan();
+        p.fs = new Ex[args.size()];
+        p.ordinality = srf.b("ordinality");
+        List<Out> outs = new ArrayList<>();
+        for (int i = 0; i < args.size(); i++) {
+            X x = compile(List.of(), args.get(i));
+            if (x.type.elem == null && !x.type.isUnknown())
+                throw SqlErr.of("42883", "function unnest(%s) does not exist", x.type.pgName);
+            p.fs[i] = x.f;
+            outs.add(new Out("unnest", null, x.type.elem != null ? x.type.elem : Type.DYNAMIC, null));
+        }
+        if (p.ordinality) outs.add(new Out("ordinality", null, Type.INT8, null));
+        p.outs = outs;
+        return p;
+    }
+
+    static boolean srfCall(Object ast) {
+        return ast instanceof Node n && n.is("fn") && "unnest".equals(n.get(0));
+    }
+
+    private static Object liftSrf(Object ast, List<Node> calls) {
+        if (srfCall(ast)) {
+            List<?> args = (List<?>) ((Node) ast).get(1);
+            if (args.size() != 1)
+                throw SqlErr.of("42883", "function unnest(%s) does not exist", String.join(", ", java.util.Collections.nCopies(args.size(), "anyarray")));
+            calls.add((Node) args.get(0));
+            return Node.of("col", "__srf", "srf_" + (calls.size() - 1));
+        }
+        if (ast instanceof Node n) {
+            Object[] b = null;
+            for (int i = 0; i < n.a.length; i++) {
+                Object x = liftSrf(n.a[i], calls);
+                if (x != n.a[i]) { if (b == null) b = n.a.clone(); b[i] = x; }
+            }
+            return b == null ? n : new Node(n.op, b);
+        }
+        if (ast instanceof List<?> l) {
+            List<Object> out = null;
+            for (int i = 0; i < l.size(); i++) {
+                Object x = liftSrf(l.get(i), calls);
+                if (x != l.get(i)) { if (out == null) out = new ArrayList<>(l); out.set(i, x); }
+            }
+            return out == null ? l : out;
+        }
+        return ast;
+    }
+
+    private static String srfLabel(Object ast) {
+        Object a = ast;
+        while (true) {
+            if (srfCall(a)) return "unnest";
+            if (a instanceof Node n && n.is("cast")) { a = n.get(0); continue; }
+            return null;
+        }
+    }
+
+    /** a select list calling unnest reads like a LATERAL join to the zipped arrays,
+     *  so each source row repeats once per element */
+    static M liftSrfs(M q) {
+        List<Node> calls = new ArrayList<>();
+        List<M> items = new ArrayList<>();
+        for (M item : q.<M>l("items")) {
+            if ("expr".equals(item.s("kind"))) {
+                Object expr = item.get("expr");
+                Object lifted = liftSrf(expr, calls);
+                if (lifted != expr) {
+                    M copy = new M(item);
+                    copy.put("expr", lifted);
+                    if (!item.has("alias")) copy.set("alias", srfLabel(expr));
+                    item = copy;
+                }
+            }
+            items.add(item);
+        }
+        if (calls.isEmpty()) return q;
+        boolean aggregated = q.has("having") || !q.l("group-by").isEmpty();
+        for (M item : items) if (containsAggregate(item.get("expr")) || containsWindow(item.get("expr"))) aggregated = true;
+        if (aggregated) throw SqlErr.unsupported("set returning functions with aggregates or window functions");
+        List<String> cols = new ArrayList<>();
+        for (int i = 0; i < calls.size(); i++) cols.add("srf_" + i);
+        // hidden keeps the lifted columns out of *
+        M srfItem = M.of("alias", "__srf", "columns", cols, "lateral", true, "hidden", true,
+            "subquery", M.of("srf", M.of("args", calls, "ordinality", false)));
+        M out = new M(q);
+        out.put("items", items);
+        if (q.has("from")) {
+            List<M> joins = new ArrayList<>(q.<M>l("joins"));
+            joins.add(M.of("kind", "cross", "item", srfItem));
+            out.put("joins", joins);
+        } else out.put("from", srfItem);
+        return out;
     }
 
     // insert, update, delete

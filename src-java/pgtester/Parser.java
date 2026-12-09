@@ -33,7 +33,7 @@ import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** sql text -> statement maps and expression nodes, mirroring pg-tester.parse */
+/** sql text -> statement maps and expression nodes */
 public final class Parser {
     private Parser() {}
 
@@ -814,6 +814,21 @@ public final class Parser {
             "restart-identity", "restart".equalsIgnoreCase(m.group(2)), "cascade", "cascade".equalsIgnoreCase(m.group(3)));
     }
 
+    /** unnest in FROM reads like a LATERAL subquery over the set returning function;
+     *  a single column takes the table alias as its name */
+    private static M tableFunction(TableFunction tf, M named) {
+        Node f = expr(tf.getFunction());
+        if (!f.is("fn") || !"unnest".equals(f.str(0))) throw SqlErr.unsupported("FROM item: %s", tf);
+        List<Object> args = (List<Object>) f.get(1);
+        String alias = named.s("alias");
+        boolean ordinality = tf.getWithClause() != null && "ordinality".equalsIgnoreCase(tf.getWithClause());
+        if (!named.has("columns") && alias != null && args.size() == 1) named.put("columns", List.of(alias));
+        named.put("alias", alias != null ? alias : "unnest");
+        named.put("lateral", true);
+        named.put("subquery", M.of("srf", M.of("args", args, "ordinality", ordinality)));
+        return named;
+    }
+
     private static M fromItem(FromItem fi) {
         if (fi == null) return null;
         Alias alias = fi.getAlias();
@@ -825,6 +840,7 @@ public final class Parser {
             return named;
         }
         if (fi instanceof LateralSubSelect ls) { named.put("subquery", query(ls.getSelect())); named.put("lateral", true); return named; }
+        if (fi instanceof TableFunction tf) return tableFunction(tf, named);
         if (fi instanceof ParenthesedSelect ps) { named.put("subquery", query(ps.getSelect())); return named; }
         if (fi instanceof ParenthesedFromItem pf && !present(pf.getJoins()) && pf.getFromItem() instanceof Select s) {
             named.put("subquery", query(s));

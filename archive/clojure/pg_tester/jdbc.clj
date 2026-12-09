@@ -6,10 +6,11 @@
             [pg-tester.interval :as interval]
             [pg-tester.json :as json]
             [pg-tester.names :as names]
+            [pg-tester.params :as params]
             [pg-tester.parse :as parse]
             [pg-tester.types :as types])
   (:import [java.math BigDecimal]
-           [java.sql BatchUpdateException Connection PreparedStatement ResultSet ResultSetMetaData SQLException SQLFeatureNotSupportedException Statement Timestamp]
+           [java.sql BatchUpdateException Connection ParameterMetaData PreparedStatement ResultSet ResultSetMetaData SQLException SQLFeatureNotSupportedException Statement Timestamp]
            [java.time Instant LocalDate LocalDateTime OffsetDateTime ZoneOffset]
            [java.time.temporal ChronoUnit]
            [javax.sql DataSource]))
@@ -58,6 +59,12 @@
                       (double (/ (rem micros 60000000) 1e6))])))
     (interval/text v)))
 
+(def ^:private as-pgjdbc-array
+  "wraps arrays as pgjdbc PgArray instances when pgjdbc is on the classpath, as code
+  written against pgjdbc expects"
+  (when (try (Class/forName "org.postgresql.jdbc.PgArray") (catch ClassNotFoundException _ nil))
+    (requiring-resolve 'pg-tester.pgjdbc-array/wrap)))
+
 (defn- sql-array
   "a java.sql.Array holding a vector of stored values"
   ^java.sql.Array [elem-type values]
@@ -69,16 +76,24 @@
                            a (make-array (if nested Object element-class) (count vs))]
                        (dotimes [i (count vs)]
                          (let [v (nth vs i)]
-                           (aset ^objects a i (if (vector? v) (java-array v) v))))
+                           (aset ^objects a i (cond (vector? v) (java-array v)
+                                                    (instance? pg_tester.types.Bytes v) (types/bytes-of v)
+                                                    :else v))))
                        a))]
-    (reify java.sql.Array
-      (getBaseTypeName [_] (:name info))
-      (getBaseType [_] (int (:sql-type info)))
-      (^Object getArray [_] (java-array values))
-      (^Object getArray [_ ^java.util.Map _] (java-array values))
-      (^Object getArray [_ ^long index ^int n] (java-array (subvec values (dec index) (min (count values) (+ (dec index) n)))))
-      (free [_])
-      (toString [_] (types/text-form values)))))
+    (cond-> (reify java.sql.Array
+              (getBaseTypeName [_] (:name info))
+              (getBaseType [_] (int (:sql-type info)))
+              (^Object getArray [_] (java-array values))
+              (^Object getArray [_ ^java.util.Map _] (java-array values))
+              (^Object getArray [_ ^long index ^int n] (java-array (subvec values (dec index) (min (count values) (+ (dec index) n)))))
+              (^Object getArray [this ^long index ^int n ^java.util.Map _] (.getArray this index n))
+              (^ResultSet getResultSet [_] (throw (SQLFeatureNotSupportedException. "pg-tester does not support getResultSet")))
+              (^ResultSet getResultSet [_ ^java.util.Map _] (throw (SQLFeatureNotSupportedException. "pg-tester does not support getResultSet")))
+              (^ResultSet getResultSet [_ ^long _ ^int _] (throw (SQLFeatureNotSupportedException. "pg-tester does not support getResultSet")))
+              (^ResultSet getResultSet [_ ^long _ ^int _ ^java.util.Map _] (throw (SQLFeatureNotSupportedException. "pg-tester does not support getResultSet")))
+              (free [_])
+              (toString [_] (types/text-form values)))
+      as-pgjdbc-array as-pgjdbc-array)))
 
 (defn- jdbc-object
   "the object getObject returns for a stored value of type t"
@@ -90,6 +105,7 @@
         (:json :jsonb) (pg-object t (json/text v))
         (:tsvector :tsquery) (pg-object t (str v))
         :interval (pg-interval v)
+        :bytea (types/bytes-of v)
         v))))
 
 (defn- param-value
@@ -97,6 +113,12 @@
   [v]
   (cond
     (nil? v) nil
+    (bytes? v) (types/bytes-value v)
+    ;; pgjdbc can't send these without an explicit type
+    (or (instance? Instant v) (instance? java.time.ZonedDateTime v))
+    (throw (SQLException. (str "Can't infer the SQL type to use for an instance of " (.getName (class v))
+                               ". Use setObject() with an explicit Types value to specify the type to use.")
+                          "07006"))
     (and pg-object-class (instance? ^Class pg-object-class v))
     (let [kind (call v "getType")
           text (call v "getValue")]
@@ -113,6 +135,33 @@
                                    (types/coerce (mapv param-value (seq ^objects (.getArray a))) (types/array-of elem) nil))
     (.isArray (class v)) (mapv param-value (seq v))
     :else v))
+
+;; parameter metadata
+
+(defn- parameter-meta
+  "describes parameters by the types postgres would infer for them"
+  ^ParameterMetaData [db conn-state stmt]
+  (let [state @conn-state
+        types (if stmt
+                (binding [names/*search-path* (names/session-path (:session state))]
+                  (params/param-types (or (:tx state) @(:state db)) stmt))
+                [])
+        info (fn [i]
+               (when-not (<= 1 i (count types))
+                 (err/throw! "22023" "The parameter index is out of range: %d, number of parameters: %d." i (count types)))
+               (types/type-info (nth types (dec i))))]
+    (reify ParameterMetaData
+      (getParameterCount [_] (count types))
+      (getParameterType [_ i] (:sql-type (info i)))
+      (getParameterTypeName [_ i] (:name (info i)))
+      (getParameterClassName [_ i] (:class-name (info i)))
+      (getParameterMode [_ _] ParameterMetaData/parameterModeIn)
+      (isNullable [_ _] ParameterMetaData/parameterNullableUnknown)
+      (isSigned [_ i] (= :numeric (types/category (nth types (dec i)))))
+      (getPrecision [_ _] 0)
+      (getScale [_ _] 0)
+      (unwrap [this iface] (if (.isInstance ^Class iface this) this (throw (SQLException. (str "Cannot unwrap to " (.getName ^Class iface))))))
+      (isWrapperFor [this iface] (.isInstance ^Class iface this)))))
 
 ;; result sets
 
@@ -181,7 +230,7 @@
         or-zero (fn [v f] (if (nil? v) (f 0) (f v)))
         ;; arrays, json and intervals convert to the objects pgjdbc returns
         converters (mapv (fn [{t :type}]
-                           (when (or (#{:json :jsonb :interval :tsvector :tsquery} t) (types/array-elem t))
+                           (when (or (#{:json :jsonb :interval :tsvector :tsquery :bytea} t) (types/array-elem t))
                              #(jdbc-object t %)))
                          columns)
         object (fn [i]
@@ -189,7 +238,12 @@
                    (if-let [convert (nth converters (dec i))]
                      (convert v)
                      v)))
-        text (fn [i] (some-> (value i) types/text-form))]
+        text (fn [i] (some-> (value i) types/text-form))
+        ;; other types give their text's bytes, as pgjdbc does
+        bytes-at (fn [i] (let [v (value i)]
+                           (cond (nil? v) nil
+                                 (instance? pg_tester.types.Bytes v) (types/bytes-of v)
+                                 :else (.getBytes (types/text-form v) "UTF-8"))))]
     (reify ResultSet
       (next [_] (if (< @pos n) (< (swap! pos inc) n) false))
       (close [_] (reset! closed true))
@@ -214,6 +268,8 @@
       (^Object getObject [_ ^String l ^Class cls] (convert-to (object (find-col l)) cls))
       (^String getString [_ ^int i] (text i))
       (^String getString [_ ^String l] (text (find-col l)))
+      (^bytes getBytes [_ ^int i] (bytes-at i))
+      (^bytes getBytes [_ ^String l] (bytes-at (find-col l)))
       (^java.sql.Array getArray [_ ^int i] (object i))
       (^java.sql.Array getArray [_ ^String l] (object (find-col l)))
       (^int getInt [_ ^int i] (or-zero (value i) int))
@@ -272,20 +328,22 @@
 (defn- commit!
   "applies the transaction's changes on top of whatever committed since it began"
   [db conn-state]
-  (let [aborted (:aborted @conn-state)]
-    (try
-      (locking (:lock db)
-        (let [{:keys [tx base]} @conn-state]
-          (when (and tx (not aborted))
-            (reset! (:state db) (engine/merge-db base tx @(:state db))))))
-      (finally
-        (end-settings! conn-state aborted)
-        (end-tx! db conn-state)))))
+  (locking conn-state
+    (let [aborted (:aborted @conn-state)]
+      (try
+        (locking (:lock db)
+          (let [{:keys [tx base]} @conn-state]
+            (when (and tx (not aborted))
+              (reset! (:state db) (engine/merge-db base tx @(:state db))))))
+        (finally
+          (end-settings! conn-state aborted)
+          (end-tx! db conn-state))))))
 
 (defn- rollback!
   [db conn-state]
-  (end-settings! conn-state true)
-  (end-tx! db conn-state))
+  (locking conn-state
+    (end-settings! conn-state true)
+    (end-tx! db conn-state)))
 
 (defn- set-path!
   "SET search_path. inside a transaction the value before the first SET is kept
@@ -349,44 +407,48 @@
 (defn- control!
   "transaction control written as sql"
   [db conn-state stmt]
-  (when (:closed @conn-state)
-    (err/throw! "08003" "This connection has been closed."))
-  (case (:op stmt)
+  (locking conn-state
+    (when (:closed @conn-state)
+      (err/throw! "08003" "This connection has been closed."))
+    (case (:op stmt)
     ;; begin inside a transaction only warns in postgres
-    :begin (when-not (in-transaction? @conn-state) (swap! conn-state assoc :explicit true))
-    :commit (commit! db conn-state)
-    :rollback (rollback! db conn-state)
-    :savepoint (savepoint! db conn-state (:name stmt))
-    :release (release! conn-state (:name stmt))
-    :rollback-to (rollback-to! conn-state (:name stmt))
-    :set-path (set-path! conn-state stmt)
-    :set nil))
+      :begin (when-not (in-transaction? @conn-state) (swap! conn-state assoc :explicit true))
+      :commit (commit! db conn-state)
+      :rollback (rollback! db conn-state)
+      :savepoint (savepoint! db conn-state (:name stmt))
+      :release (release! conn-state (:name stmt))
+      :rollback-to (rollback-to! conn-state (:name stmt))
+      :set-path (set-path! conn-state stmt)
+      :set nil)))
 
 (defn- run-work
   "applies (work db now) for a connection. autocommit work applies to the shared db
-  atomically; inside a transaction it applies to the connection's working copy"
+  atomically; inside a transaction it applies to the connection's working copy.
+  locked per connection like pgjdbc, which runs one statement at a time per
+  connection, so threads sharing it lose no work"
   [db conn-state work]
-  (let [{:keys [closed auto-commit aborted explicit]} @conn-state]
-    (when closed
-      (err/throw! "08003" "This connection has been closed."))
-    (if (and auto-commit (not explicit))
-      (locking (:lock db)
-        (let [res (work @(:state db) (now-ts))]
-          (reset! (:state db) (:db res))
-          res))
-      (do
-        (when aborted
-          (err/throw! "25P02" "current transaction is aborted, commands ignored until end of transaction block"))
-        (ensure-tx! db conn-state)
-        (try
-          (rebase! db conn-state)
-          (let [{:keys [tx tx-now]} @conn-state
-                res (work tx tx-now)]
-            (swap! conn-state assoc :tx (:db res))
-            res)
-          (catch SQLException e
-            (swap! conn-state assoc :aborted true)
-            (throw e)))))))
+  (locking conn-state
+    (let [{:keys [closed auto-commit aborted explicit]} @conn-state]
+      (when closed
+        (err/throw! "08003" "This connection has been closed."))
+      (if (and auto-commit (not explicit))
+        (locking (:lock db)
+          (let [res (work @(:state db) (now-ts))]
+            (reset! (:state db) (:db res))
+            res))
+        (do
+          (when aborted
+            (err/throw! "25P02" "current transaction is aborted, commands ignored until end of transaction block"))
+          (ensure-tx! db conn-state)
+          (try
+            (rebase! db conn-state)
+            (let [{:keys [tx tx-now]} @conn-state
+                  res (work tx tx-now)]
+              (swap! conn-state assoc :tx (:db res))
+              res)
+            (catch SQLException e
+              (swap! conn-state assoc :aborted true)
+              (throw e))))))))
 
 (defn- run-statement
   [db conn-state stmt params return-keys untyped]
@@ -438,6 +500,22 @@
         set-other (fn [i v]
                     (set-param i (some-> v str))
                     (when (some? v) (swap! untyped assoc i :unknown)))
+        ;; pgjdbc converts a java.util.Date by the target type: timestamps and dates
+        ;; bind as such, strings and OTHER send its toString text
+        set-typed (fn [i v t]
+                    (if (and (instance? java.util.Date v)
+                             (not (instance? Timestamp v)) (not (instance? java.sql.Date v)) (not (instance? java.sql.Time v)))
+                      (let [ms (.getTime ^java.util.Date v)]
+                        (condp = (int t)
+                          java.sql.Types/TIMESTAMP (set-param i (Timestamp. ms))
+                          java.sql.Types/DATE (set-param i (java.sql.Date. ms))
+                          java.sql.Types/OTHER (set-other i (str v))
+                          java.sql.Types/TIMESTAMP_WITH_TIMEZONE
+                          (throw (SQLException. "Cannot cast an instance of java.util.Date to type Types.TIMESTAMP_WITH_TIMEZONE" "07006"))
+                          (if (#{java.sql.Types/VARCHAR java.sql.Types/CHAR java.sql.Types/LONGVARCHAR} (int t))
+                            (set-param i (str v))
+                            (set-param i v))))
+                      (if (and (= t java.sql.Types/OTHER) (string? v)) (set-other i v) (set-param i v))))
         return-keys-for (fn [stmt] (when (#{:insert :update :delete} (:op stmt)) (:return-keys opts)))
         to-result (fn [this stmt res]
                     (let [rs (some->> (:result-set res) (result-set this))]
@@ -516,6 +594,7 @@
       (^ResultSet executeQuery [this ^String s] (query this (parse/parse s)))
       (^int executeUpdate [this ^String s] (int (run-update this (parse/parse s))))
       (getResultSet [_] (:rs @current))
+      (getParameterMetaData [_] (check-open) (parameter-meta db conn-state prepared))
       (getUpdateCount [_] (int (:update-count @current -1)))
       (getLargeUpdateCount [_] (long (:update-count @current -1)))
       (^boolean getMoreResults [_] (more-results))
@@ -528,11 +607,12 @@
       (executeBatch [this] (int-array (run-batch! this)))
       (executeLargeBatch [this] (long-array (run-batch! this)))
       (^void setObject [_ ^int i ^Object v] (set-param i v))
-      (^void setObject [_ ^int i ^Object v ^int t] (if (and (= t java.sql.Types/OTHER) (string? v)) (set-other i v) (set-param i v)))
-      (^void setObject [_ ^int i ^Object v ^int t ^int _] (if (and (= t java.sql.Types/OTHER) (string? v)) (set-other i v) (set-param i v)))
+      (^void setObject [_ ^int i ^Object v ^int t] (set-typed i v t))
+      (^void setObject [_ ^int i ^Object v ^int t ^int _] (set-typed i v t))
       (^void setNull [_ ^int i ^int _] (set-param i nil))
       (^void setNull [_ ^int i ^int _ ^String _] (set-param i nil))
       (setString [_ i v] (set-param i v))
+      (setBytes [_ i v] (set-param i v))
       (setInt [_ i v] (set-param i (Integer/valueOf v)))
       (setLong [_ i v] (set-param i (Long/valueOf v)))
       (setShort [_ i v] (set-param i (Short/valueOf v)))
@@ -744,27 +824,28 @@
           (sql-array elem (types/coerce (mapv param-value elements) (types/array-of elem) nil))))
       (getAutoCommit [_] (:auto-commit @conn-state))
       (setAutoCommit [_ v]
-        (when (and v (not (:auto-commit @conn-state)))
-          (commit! db conn-state))
-        (swap! conn-state assoc :auto-commit v))
+        (locking conn-state
+          (when (and v (not (:auto-commit @conn-state)))
+            (commit! db conn-state))
+          (swap! conn-state assoc :auto-commit v)))
       (commit [_] (commit! db conn-state))
       (^void rollback [_] (rollback! db conn-state))
       (^java.sql.Savepoint setSavepoint [_]
         (check-savepoints)
         (let [id (swap! savepoint-ids inc)]
-          (savepoint! db conn-state (str "JDBC_SAVEPOINT_" id))
+          (locking conn-state (savepoint! db conn-state (str "JDBC_SAVEPOINT_" id)))
           (jdbc-savepoint id nil)))
       (^java.sql.Savepoint setSavepoint [_ ^String name]
         (check-savepoints)
-        (savepoint! db conn-state name)
+        (locking conn-state (savepoint! db conn-state name))
         (jdbc-savepoint nil name))
       (^void rollback [_ ^java.sql.Savepoint sp]
         (check-savepoints)
-        (rollback-to! conn-state (savepoint-name sp)))
+        (locking conn-state (rollback-to! conn-state (savepoint-name sp))))
       (releaseSavepoint [_ sp]
         (check-savepoints)
-        (release! conn-state (savepoint-name sp)))
-      (close [_] (rollback! db conn-state) (swap! conn-state assoc :closed true))
+        (locking conn-state (release! conn-state (savepoint-name sp))))
+      (close [_] (locking conn-state (rollback! db conn-state) (swap! conn-state assoc :closed true)))
       (isClosed [_] (:closed @conn-state))
       (isValid [_ _] (not (:closed @conn-state)))
       (getTransactionIsolation [_] Connection/TRANSACTION_READ_COMMITTED)

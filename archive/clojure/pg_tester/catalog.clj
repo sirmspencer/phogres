@@ -149,7 +149,7 @@
          (nil? limit) (nil? offset) (nil? set-op) (nil? values) (empty? windows)
          (not-any? #(and (vector? %) (#{:fn :window} (first %))
                          (or (= :window (first %))
-                             (#{"count" "sum" "avg" "min" "max" "array_agg" "string_agg" "bool_and" "bool_or" "every" "jsonb_agg" "jsonb_object_agg"} (second %))))
+                             (#{"count" "sum" "avg" "min" "max" "array_agg" "string_agg" "bool_and" "bool_or" "every" "json_agg" "jsonb_agg" "json_object_agg" "jsonb_object_agg"} (second %))))
                    (tree-seq coll? seq items)))))
 
 (defn- identity-sequence?

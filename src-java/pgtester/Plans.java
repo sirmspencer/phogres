@@ -208,6 +208,11 @@ final class SetPlan extends Plan {
     X limit, offset;
 }
 
+final class SrfPlan extends Plan {
+    Ex[] fs;
+    boolean ordinality;
+}
+
 final class ValuesPlan extends Plan {
     Ex[][] values;
     Type[][] rowTypes;

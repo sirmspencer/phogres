@@ -177,7 +177,7 @@ final class Catalog {
         return out;
     }
 
-    static final Set<String> AGGREGATES = Set.of("count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or", "every", "jsonb_agg", "jsonb_object_agg");
+    static final Set<String> AGGREGATES = Set.of("count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or", "every", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg");
 
     /** postgres can write through views over one table with no grouping, distinct or limits */
     static boolean simpleView(View v) {

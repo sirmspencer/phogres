@@ -44,6 +44,7 @@ public final class Values {
         if (v instanceof Interval) return Type.INTERVAL;
         if (v instanceof TextSearch.TsVector) return Type.TSVECTOR;
         if (v instanceof TextSearch.TsQuery) return Type.TSQUERY;
+        if (v instanceof Bytes) return Type.BYTEA;
         if (v instanceof List<?> l) {
             for (Object x : flatten(l)) if (x != null) return Type.arrayOf(valueType(x));
             return Type.arrayOf(Type.TEXT);
@@ -64,7 +65,9 @@ public final class Values {
     }
 
     private static SqlErr invalid(Type t, Object v) {
-        return SqlErr.of("22P02", "invalid input syntax for type %s: \"%s\"", t.pgName, v);
+        // date and time input errors have their own sqlstate
+        String state = t == Type.TIMESTAMP || t == Type.TIMESTAMPTZ || t == Type.DATE ? "22007" : "22P02";
+        return SqlErr.of(state, "invalid input syntax for type %s: \"%s\"", t.pgName, v);
     }
 
     private static SqlErr mismatch(Type t, Object v) {
@@ -171,10 +174,46 @@ public final class Values {
     private static final Pattern DATE_SPACE = Pattern.compile("^(\\d{4}-\\d{2}-\\d{2}) ");
     private static final Pattern SHORT_OFFSET = Pattern.compile("(T[\\d:.]+[+-]\\d{2})$");
 
+    private static final Map<String, Integer> ZONE_ABBREVIATIONS = Map.ofEntries(
+        Map.entry("utc", 0), Map.entry("ut", 0), Map.entry("gmt", 0), Map.entry("z", 0),
+        Map.entry("est", -5), Map.entry("edt", -4), Map.entry("cst", -6), Map.entry("cdt", -5),
+        Map.entry("mst", -7), Map.entry("mdt", -6), Map.entry("pst", -8), Map.entry("pdt", -7));
+
+    private static final Map<String, Integer> MONTHS = Map.ofEntries(
+        Map.entry("jan", 1), Map.entry("feb", 2), Map.entry("mar", 3), Map.entry("apr", 4),
+        Map.entry("may", 5), Map.entry("jun", 6), Map.entry("jul", 7), Map.entry("aug", 8),
+        Map.entry("sep", 9), Map.entry("oct", 10), Map.entry("nov", 11), Map.entry("dec", 12));
+
+    private static final Pattern WRITTEN_DATETIME = Pattern.compile(
+        "(?i)(?:[a-z]{3}[a-z]*,?\\s+)?([a-z]{3})[a-z]*\\.?\\s+(\\d{1,2}),?\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,9}))?)?\\s+(?:([a-z]+)\\s+)?(\\d{4})(?:\\s+([a-z]+))?");
+
+    /** text in the form java.util.Date.toString and postgres's Postgres DateStyle print:
+     *  [Dow] Mon DD HH:MM[:SS[.fff]] [zone] YYYY [zone] */
+    private static Object parseWrittenDatetime(String s) {
+        var m = WRITTEN_DATETIME.matcher(s.trim());
+        if (!m.matches()) return null;
+        Integer month = MONTHS.get(m.group(1).toLowerCase());
+        String zone1 = m.group(7), zone2 = m.group(9);
+        String zone = zone1 != null ? zone1 : zone2;
+        Integer offset = zone == null ? null : ZONE_ABBREVIATIONS.get(zone.toLowerCase());
+        if (month == null || (zone != null && offset == null) || (zone1 != null && zone2 != null)) return null;
+        int nanos = m.group(6) == null ? 0 : Integer.parseInt((m.group(6) + "00000000").substring(0, 9));
+        try {
+            LocalDateTime local = LocalDateTime.of(Integer.parseInt(m.group(8)), month, Integer.parseInt(m.group(2)),
+                Integer.parseInt(m.group(3)), Integer.parseInt(m.group(4)),
+                m.group(5) == null ? 0 : Integer.parseInt(m.group(5)), nanos);
+            return offset == null ? local : OffsetDateTime.of(local, java.time.ZoneOffset.ofHours(offset));
+        } catch (java.time.DateTimeException e) {
+            return null;
+        }
+    }
+
     static Object parseDatetime(Type t, String s0) {
         String s = s0.trim();
         s = DATE_SPACE.matcher(s).replaceFirst("$1T");
         s = SHORT_OFFSET.matcher(s).replaceAll("$1:00");
+        Object written = parseWrittenDatetime(s);
+        if (written != null) return written;
         try { return OffsetDateTime.parse(s); } catch (DateTimeParseException e) { /* next */ }
         try { return LocalDateTime.parse(s); } catch (DateTimeParseException e) { /* next */ }
         try { return LocalDate.parse(s); } catch (DateTimeParseException e) { /* next */ }
@@ -196,7 +235,11 @@ public final class Values {
     }
 
     private static java.sql.Date toDate(Object v) {
-        if (v instanceof String s) v = parseDatetime(Type.DATE, s);
+        if (v instanceof String s) {
+            v = parseDatetime(Type.DATE, s);
+            // date input ignores a written time zone
+            if (v instanceof OffsetDateTime o) v = o.toLocalDate();
+        }
         if (v instanceof java.sql.Date d) return d;
         if (v instanceof LocalDate d) return java.sql.Date.valueOf(d);
         if (v instanceof Timestamp ts) return java.sql.Date.valueOf(ts.toLocalDateTime().toLocalDate());
@@ -244,6 +287,10 @@ public final class Values {
         if (t == Type.TSQUERY) {
             if (v instanceof TextSearch.TsQuery) return v;
             if (v instanceof String s) return TextSearch.parseTsquery(s, false);
+            throw mismatch(t, v);
+        }
+        if (t == Type.BYTEA) {
+            if (v instanceof Bytes) return v;
             throw mismatch(t, v);
         }
         if (t.isArray()) return toArray(t, v, args);

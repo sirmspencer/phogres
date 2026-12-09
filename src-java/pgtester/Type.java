@@ -50,6 +50,7 @@ public final class Type {
     public static final Type INTERVAL = base("interval", Types.OTHER, "org.postgresql.util.PGInterval", "interval", "interval");
     public static final Type TSVECTOR = base("tsvector", Types.OTHER, "org.postgresql.util.PGobject", "tsvector", "tsvector");
     public static final Type TSQUERY = base("tsquery", Types.OTHER, "org.postgresql.util.PGobject", "tsquery", "tsquery");
+    public static final Type BYTEA = base("bytea", Types.BINARY, "[B", "bytea", "bytea");
     /** untyped literal, e.g. 'abc' before context gives it a type */
     public static final Type UNKNOWN = new Type("unknown", "unknown", "unknown", null, Types.VARCHAR, "java.lang.String", null, null, -1);
     /** type known only at run time, e.g. an untyped parameter */
@@ -90,7 +91,7 @@ public final class Type {
             {"varchar", "varchar"}, {"character varying", "varchar"}, {"char", "bpchar"}, {"character", "bpchar"}, {"bpchar", "bpchar"},
             {"boolean", "bool"}, {"bool", "bool"}, {"uuid", "uuid"}, {"timestamp", "timestamp"}, {"timestamp without time zone", "timestamp"},
             {"timestamptz", "timestamptz"}, {"timestamp with time zone", "timestamptz"}, {"date", "date"},
-            {"json", "json"}, {"jsonb", "jsonb"}, {"interval", "interval"}, {"tsvector", "tsvector"}, {"tsquery", "tsquery"}};
+            {"json", "json"}, {"jsonb", "jsonb"}, {"interval", "interval"}, {"tsvector", "tsvector"}, {"tsquery", "tsquery"}, {"bytea", "bytea"}};
         for (String[] n : names) NAMES.put(n[0], BY_KEY.get(n[1]));
     }
 
