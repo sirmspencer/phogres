@@ -203,11 +203,17 @@ final class Table {
     Object schemaKey;
     M refreshQuery;         // a materialized view's query, null for a table
     Ex[] generated;         // by column position, null for a column that is not generated
+    M partitionBy;          // a partitioned table's strategy and key, as written
+    String partitionOf;     // a partition's parent; its rows are stored in the root of its tree
+    M bound;                // a partition's bound
+    Ex routing;             // a partitioned root: whether a row belongs to some partition
+    Object partitionsKey;   // a partitioned root: changes when its tree does
 
     Table copy() {
         Table t = new Table();
         t.name = name; t.columns = columns; t.colIndex = colIndex; t.rows = rows; t.uniques = uniques;
         t.fks = fks; t.checks = checks; t.schemaKey = schemaKey; t.refreshQuery = refreshQuery; t.generated = generated;
+        t.partitionBy = partitionBy; t.partitionOf = partitionOf; t.bound = bound; t.routing = routing; t.partitionsKey = partitionsKey;
         return t;
     }
 

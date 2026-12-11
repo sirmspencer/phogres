@@ -1769,7 +1769,10 @@ final class Planner {
         for (int i = 0; i < ks.length; i++) {
             String k = Names.lookupRel(db, names.get(i));
             Table t = db.table(k);
-            if (t != null) ks[i] = t.schemaKey;
+            if (t != null && t.partitionOf != null) {
+                Table root = Partitions.root(db, t);
+                ks[i] = new Key(t.schemaKey, root.schemaKey, root.partitionsKey);
+            } else if (t != null) ks[i] = t.schemaKey;
             else {
                 View v = db.view(k);
                 if (v != null) ks[i] = new Key("view", new Id(v.query), v.columns, schemas(db, v.query));
@@ -1841,6 +1844,18 @@ final class Planner {
             List<Entry> es = new ArrayList<>();
             for (int i = 0; i < cte.columns.size(); i++) es.add(Entry.of(source, cte.tables.get(i), cte.columns.get(i), cte.types.get(i), i));
             return new Scoped(src, es);
+        }
+        Table part = t != null && !item.has("subquery") ? db.table(t) : null;
+        if (part != null && part.partitionOf != null) {
+            // a partition reads like a subquery over its root, named after the partition
+            M sub = new M(item);
+            sub.put("subquery", Partitions.query(db, part));
+            sub.put("alias", item.has("alias") ? item.s("alias") : Names.bare(t));
+            sub.put("lateral", false);
+            Scoped s = sourceScope1(sub, left);
+            List<Entry> es = new ArrayList<>();
+            for (Entry e : s.entries) { e = e.copy(); e.table = Names.bare(t); es.add(e); }
+            return new Scoped(s.source, es);
         }
         View view = t != null && !item.has("subquery") && db.table(t) == null ? db.view(t) : null;
         if (view != null) {
@@ -2894,7 +2909,9 @@ final class Planner {
         p.defaults = defaults(t);
         String source = stmt.has("alias") ? stmt.s("alias") : Names.bare(stmt.s("table"));
         p.conflict = planConflict(t, source, stmt.m("on-conflict"));
-        p.outs = items == null ? null : outputColumns(tableScope(t, source), items);
+        p.outs = items == null ? null : outputColumns(targetScope(t, stmt, source), items);
+        planPartitionCheck(t, stmt, c -> p.partitionCheck = c);
+        p.partitionName = stmt.s("partition-name");
         return p;
     }
 
@@ -2905,7 +2922,7 @@ final class Planner {
         List<M> joins = stmt.l("joins");
         TargetPlan p = new TargetPlan();
         if (joins.isEmpty()) {
-            List<Entry> scope = tableScope(t, source);
+            List<Entry> scope = targetScope(t, stmt, source);
             p.scope = scope;
             p.star = scope;
             p.pred = where == null ? null : compile(scope, where).f;
@@ -2914,7 +2931,7 @@ final class Planner {
         }
         int width = t.columns.size();
         int[] pk = t.pk();
-        List<Entry> entries = tableScope(t, source);
+        List<Entry> entries = targetScope(t, stmt, source);
         for (Entry e : entries) e.pk = pk;
         FromPlan fp = new FromPlan();
         fp.scope = entries;
@@ -2964,7 +2981,22 @@ final class Planner {
         p.defaults = defaults(t);
         List<M> items = stmt.has("returning") ? stmt.l("returning") : returnKeysItems(returnKeys);
         p.outs = items == null ? null : compileOutputs(scope, expandItems(scope, p.target.star, items));
+        planPartitionCheck(t, stmt, c -> p.partitionCheck = c);
+        p.partitionName = stmt.s("partition-name");
         return p;
+    }
+
+    /** the target table's columns. a statement written against a partition names the partition as their table */
+    static List<Entry> targetScope(Table t, M stmt, String source) {
+        if (!stmt.has("partition-name")) return tableScope(t, source);
+        Table named = t.copy();
+        named.name = stmt.s("partition-name");
+        return tableScope(named, source);
+    }
+
+    /** a statement written against a partition checks each new row against the partition's bound */
+    void planPartitionCheck(Table t, M stmt, java.util.function.Consumer<Ex> set) {
+        if (stmt.has("partition-check")) set.accept(compile(tableScope(t, t.name), stmt.n("partition-check")).f);
     }
 
     DeletePlan planDelete(Table t, M stmt, Object returnKeys) {

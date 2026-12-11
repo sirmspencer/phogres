@@ -295,6 +295,9 @@ public final class Parser {
     private static Node columnExpr(Column c) {
         String n = c.getColumnName();
         String qualifier = c.getTable() != null && c.getTable().getName() != null ? ident(c.getTable().getName()) : null;
+        // JSqlParser reads RETURNING new.x and old.x as row versions without a table; here they name aliases
+        String full = c.getFullyQualifiedName();
+        if (qualifier == null && full != null && full.endsWith("." + n)) qualifier = ident(full.substring(0, full.length() - n.length() - 1));
         if (qualifier == null && n.equalsIgnoreCase("default")) return Node.of("default");
         if (qualifier == null && KEYWORD_COLUMNS.contains(n.toLowerCase())) return Node.of("fn", n.toLowerCase(), List.of());
         Node base = Node.of("col", qualifier, ident(n));
@@ -727,7 +730,11 @@ public final class Parser {
 
     private static M selectItem(SelectItem<?> si) {
         Expression e = si.getExpression();
-        if (e instanceof AllTableColumns atc) return M.of("kind", "all", "table", ident(atc.getTable().getName()));
+        if (e instanceof AllTableColumns atc) {
+            // JSqlParser reads RETURNING new.* and old.* as row versions without a table; here they name aliases
+            String t = atc.getTable() != null ? atc.getTable().getName() : atc.toString().replaceAll("\\s*\\.\\s*\\*$", "");
+            return M.of("kind", "all", "table", ident(t));
+        }
         if (e instanceof AllColumns) return M.of("kind", "all");
         return M.of("kind", "expr", "expr", expr(e), "alias", si.getAlias() != null ? ident(si.getAlias().getName()) : null);
     }
@@ -976,7 +983,7 @@ public final class Parser {
         throw SqlErr.unsupported("statement: %s", st.getClass().getSimpleName());
     }
 
-    private static M subQuery(String sql) {
+    static M subQuery(String sql) {
         Statement st;
         try { st = CCJSqlParserUtil.parse(sql); } catch (JSQLParserException e) { throw syntaxError(e); }
         if (!(st instanceof Select)) throw SqlErr.of("42601", "syntax error at or near \"%s\"", sql.trim().split("\\s+")[0]);
@@ -1330,6 +1337,8 @@ public final class Parser {
             return M.of("action", "set-default", "column", ident(m.group(1)), "drop-default", true);
         if ((m = Pattern.compile("(?is)alter\\s+(?:column\\s+)?(\\S+)\\s+(set|drop)\\s+not\\s+null").matcher(s)).matches())
             return M.of("action", "not-null", "column", ident(m.group(1)), "not-null", m.group(2).equalsIgnoreCase("set"));
+        if ((m = Pattern.compile("(?is)attach\\s+partition\\s+" + NAME_RE + "\\s+(for\\s+values\\s+.+|default)").matcher(s)).matches())
+            return M.of("action", "attach-partition", "child", qualifiedIdent(m.group(1)), "bound", partitionBound(m.group(2)));
         if (s.matches("(?is)replica\\s+identity\\s+(?:default|full|nothing|using\\s+index\\s+\\S+)"))
             return M.of("action", "replica-identity");
         throw SqlErr.unsupported("ALTER TABLE action: %s", s);
@@ -1385,9 +1394,71 @@ public final class Parser {
         return M.of("op", "create-schema", "name", schema, "if-not-exists", m.group(1) != null, "elements", parsed);
     }
 
+    /** an expression written in sql */
+    static Node expression(String s) { return expr(parseExpression(s)); }
+
+    // partitions
+
+    private static final Pattern PARTITION_BY = Pattern.compile("(?is)\\s*partition\\s+by\\s+(list|range|hash)\\s*\\((.*)\\)\\s*");
+    private static final Pattern TABLE_START = Pattern.compile("(?is)\\s*create\\s+(?:unlogged\\s+)?table\\s+(?:if\\s+not\\s+exists\\s+)?" + NAME_RE + "\\s*\\(");
+
+    /** the partitioning of PARTITION BY strategy (key, ...): the key's parts as written */
+    private static M partitionBy(String strategy, String key) {
+        if (strategy.equalsIgnoreCase("hash")) throw SqlErr.unsupported("PARTITION BY HASH");
+        return M.of("strategy", strategy.toLowerCase(), "key", map(topLevelSplit(key), String::trim));
+    }
+
+    /** CREATE TABLE t (...) PARTITION BY ..., which JSqlParser reads without its PARTITION BY */
+    private static M partitionedTable(String sql) {
+        Matcher m = TABLE_START.matcher(sql);
+        if (!m.lookingAt()) return null;
+        int close = closingParen(sql, m.end() - 1);
+        if (close < 0) return null;
+        Matcher p = PARTITION_BY.matcher(sql.substring(close + 1));
+        if (!p.matches()) return null;
+        M t;
+        try { t = statementData(CCJSqlParserUtil.parse(sql.substring(0, close + 1))); } catch (JSQLParserException e) { throw syntaxError(e); }
+        t.put("partition-by", partitionBy(p.group(1), p.group(2)));
+        return t;
+    }
+
+    /** a partition bound: FOR VALUES IN (...), FOR VALUES FROM (...) TO (...), or DEFAULT. values stay as written */
+    static M partitionBound(String s0) {
+        String s = s0.trim();
+        if (s.equalsIgnoreCase("default")) return M.of("kind", "default");
+        Matcher m = Pattern.compile("(?is)for\\s+values\\s+in\\s*\\((.*)\\)").matcher(s);
+        if (m.matches()) return M.of("kind", "in", "values", map(topLevelSplit(m.group(1)), String::trim));
+        m = Pattern.compile("(?is)for\\s+values\\s+from\\s*(\\(.*\\))\\s*to\\s*(\\(.*\\))").matcher(s);
+        if (m.matches() && closingParen(m.group(1), 0) == m.group(1).length() - 1)
+            return M.of("kind", "range", "from", map(topLevelSplit(m.group(1).substring(1, m.group(1).length() - 1)), String::trim),
+                "to", map(topLevelSplit(m.group(2).substring(1, m.group(2).length() - 1)), String::trim));
+        if (Pattern.compile("(?is)for\\s+values\\s+with\\b.*").matcher(s).matches()) throw SqlErr.unsupported("hash partitions");
+        throw SqlErr.of("42601", "syntax error in partition bound: %s", s);
+    }
+
+    private static final Pattern CREATE_PARTITION = Pattern.compile("(?is)create\\s+table\\s+(if\\s+not\\s+exists\\s+)?" + NAME_RE
+        + "\\s+partition\\s+of\\s+" + NAME_RE + "\\s*(?:\\((.*)\\)\\s*)?(for\\s+values\\s+.+?|default)"
+        + "(?:\\s+partition\\s+by\\s+(list|range|hash)\\s*\\((.+)\\))?");
+
+    /** CREATE TABLE t PARTITION OF parent [(constraints)] FOR VALUES ... */
+    private static M createPartition(String sql) {
+        Matcher m = CREATE_PARTITION.matcher(sql);
+        if (!m.matches()) return null;
+        List<M> constraints = m.group(4) == null || m.group(4).isBlank() ? List.of() : tableFragment(m.group(4)).l("constraints");
+        if (m.group(4) != null && !m.group(4).isBlank() && !tableFragment(m.group(4)).<M>l("columns").isEmpty())
+            throw SqlErr.unsupported("column options in CREATE TABLE ... PARTITION OF");
+        return M.of("op", "create-partition", "table", qualifiedIdent(m.group(2)), "if-not-exists", m.group(1) != null,
+            "parent", qualifiedIdent(m.group(3)), "constraints", constraints, "bound", partitionBound(m.group(5)),
+            "partition-by", m.group(6) != null ? partitionBy(m.group(6), m.group(7)) : null);
+    }
+
     private static M ddlStatement(String sql0) {
         String sql = trimSemicolon(sql0);
-        M m = matchFirst(DDL, sql);
+        M m = createPartition(sql);
+        if (m != null) return m;
+        m = partitionedTable(sql);
+        if (m != null) return m;
+        m = matchFirst(DDL, sql);
         if (m != null) return m;
         m = createSchema(sql);
         if (m != null) return m;

@@ -86,10 +86,6 @@ public final class PgTester {
     private static final java.util.regex.Pattern RESTORE_TRIGGER = java.util.regex.Pattern.compile(
         "(?is)create\\s+(?:or\\s+replace\\s+)?(?:constraint\\s+)?(?:event\\s+)?trigger\\b.*");
 
-    /** partitioning is not modeled: a partition stays a table of its own, apart from its parent */
-    private static final java.util.regex.Pattern RESTORE_PARTITION = java.util.regex.Pattern.compile(
-        "(?is)alter\\s+table\\s+.*\\sattach\\s+partition\\b.*");
-
     private static final java.util.regex.Pattern RESTORE_COPY = java.util.regex.Pattern.compile("(?is)copy\\s+.*\\sfrom\\s+stdin\\b.*");
 
     /** runs a plain pg_dump script (pg_dump --schema-only, or --inserts for data) on con.
@@ -110,10 +106,6 @@ public final class PgTester {
                 }
                 if (RESTORE_TRIGGER.matcher(stmt).matches()) {
                     System.err.println("pg-tester restore: skipped a trigger, pg-tester cannot run it: " + firstLine(stmt));
-                    continue;
-                }
-                if (RESTORE_PARTITION.matcher(stmt).matches()) {
-                    System.err.println("pg-tester restore: skipped a partition attach, the partition stays a separate table: " + firstLine(stmt));
                     continue;
                 }
                 if (RESTORE_COPY.matcher(stmt).matches())

@@ -222,21 +222,45 @@
         (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n")
         (finally (System/setErr saved)))
       (is (re-find #"skipped a trigger" (str err)))))
-  (testing "a partition attach is skipped with a warning, an index attach quietly"
-    (let [err (java.io.ByteArrayOutputStream.)
-          saved System/err
-          ds (PgTester/dataSource)]
-      (System/setErr (java.io.PrintStream. err true))
-      (try
-        (PgTester/restore ds (str "CREATE TABLE p (id int, flag boolean NOT NULL) PARTITION BY LIST (flag);\n"
-                                  "CREATE TABLE p_yes (id int, flag boolean NOT NULL);\n"
-                                  "CREATE INDEX p_id ON ONLY p USING btree (id);\n"
-                                  "CREATE INDEX p_yes_id ON p_yes USING btree (id);\n"
-                                  "ALTER TABLE ONLY p ATTACH PARTITION p_yes FOR VALUES IN (true);\n"
-                                  "ALTER INDEX p_id ATTACH PARTITION p_yes_id;\n"))
-        (finally (System/setErr saved)))
-      (is (= 1 (count (re-seq #"skipped a partition attach" (str err)))))
-      (is (= [] (jdbc/execute! ds ["select * from p_yes"])))))
+  (testing "a partition attach is restored, an index attach skipped"
+    (let [ds (PgTester/dataSource)]
+      (PgTester/restore ds (str "CREATE TABLE p (id int, flag boolean NOT NULL) PARTITION BY LIST (flag);\n"
+                                "CREATE TABLE p_yes (id int, flag boolean NOT NULL);\n"
+                                "CREATE INDEX p_id ON ONLY p USING btree (id);\n"
+                                "CREATE INDEX p_yes_id ON p_yes USING btree (id);\n"
+                                "ALTER TABLE ONLY p ATTACH PARTITION p_yes FOR VALUES IN (true);\n"
+                                "ALTER INDEX p_id ATTACH PARTITION p_yes_id;\n"))
+      (jdbc/execute! ds ["insert into p values (1, true)"])
+      (is (= [1] (mapv :p_yes/id (jdbc/execute! ds ["select id from p_yes"]))))))
+  (testing "a partitioned table as pg_dump writes it"
+    (let [ds (PgTester/dataSource)
+          q #(jdbc/execute! ds [%] {:builder-fn next.jdbc.result-set/as-unqualified-maps})]
+      (PgTester/restore ds (str "CREATE SCHEMA shop;\n"
+                                "CREATE TABLE shop.line (id integer NOT NULL, partitioned boolean NOT NULL, qty integer) PARTITION BY LIST (partitioned);\n"
+                                "CREATE SEQUENCE shop.line_id_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;\n"
+                                "ALTER SEQUENCE shop.line_id_seq OWNED BY shop.line.id;\n"
+                                "CREATE TABLE shop.line_child (id integer NOT NULL, partitioned boolean NOT NULL, qty integer);\n"
+                                "CREATE TABLE shop.line_rest (id integer NOT NULL, partitioned boolean NOT NULL, qty integer);\n"
+                                "CREATE TABLE shop.note (line_id integer, partitioned boolean);\n"
+                                "ALTER TABLE ONLY shop.line ATTACH PARTITION shop.line_child FOR VALUES IN (true);\n"
+                                "ALTER TABLE ONLY shop.line ATTACH PARTITION shop.line_rest DEFAULT;\n"
+                                "ALTER TABLE ONLY shop.line ALTER COLUMN id SET DEFAULT nextval('shop.line_id_seq'::regclass);\n"
+                                "ALTER TABLE ONLY shop.line ADD CONSTRAINT line_pkey PRIMARY KEY (id, partitioned);\n"
+                                "ALTER TABLE ONLY shop.line_child ADD CONSTRAINT line_child_pkey PRIMARY KEY (id, partitioned);\n"
+                                "ALTER TABLE ONLY shop.line_rest ADD CONSTRAINT line_rest_pkey PRIMARY KEY (id, partitioned);\n"
+                                "CREATE INDEX line_qty_idx ON ONLY shop.line USING btree (qty);\n"
+                                "CREATE INDEX line_child_qty_idx ON shop.line_child USING btree (qty);\n"
+                                "ALTER INDEX shop.line_pkey ATTACH PARTITION shop.line_child_pkey;\n"
+                                "ALTER INDEX shop.line_qty_idx ATTACH PARTITION shop.line_child_qty_idx;\n"
+                                "ALTER TABLE shop.note ADD CONSTRAINT note_line_fk FOREIGN KEY (line_id, partitioned) REFERENCES shop.line(id, partitioned);\n"))
+      (q "insert into shop.line (partitioned, qty) values (true, 1), (false, 2), (true, 3)")
+      (is (= [1 3] (mapv :id (q "select id from shop.line_child order by id"))))
+      (is (= [2] (mapv :id (q "select id from shop.line_rest"))))
+      (is (thrown-with-msg? java.sql.SQLException #"duplicate key"
+                            (q "insert into shop.line_child values (1, true, 9)")))
+      (q "insert into shop.note values (3, true)")
+      (is (thrown-with-msg? java.sql.SQLException #"foreign key"
+                            (q "insert into shop.note values (2, true)")))))
   (testing "COPY data is refused"
     (is (thrown-with-msg? java.sql.SQLException #"does not read COPY"
                           (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCOPY t (x) FROM stdin;\n1\n\\.\n"))))

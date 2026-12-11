@@ -247,6 +247,8 @@ final class InsertPlan {
     X[] defaults;
     ConflictPlan conflict;
     List<Out> outs;
+    Ex partitionCheck;          // rows written through a partition must satisfy it
+    String partitionName;
 }
 
 final class ConflictPlan {
@@ -269,6 +271,8 @@ final class UpdatePlan {
     List<Object[]> assignments;
     X[] defaults;
     List<Out> outs;
+    Ex partitionCheck;
+    String partitionName;
 }
 
 final class DeletePlan {

@@ -401,6 +401,10 @@ public final class Engine {
     static Outcome createIndex(Db db, M stmt) {
         String table = stmt.s("table");
         Table t = findTable(db, table);
+        if (t.partitionOf != null && stmt.b("unique") && !(stmt.b("if-not-exists") && relationExists(db, stmt.s("name")))) {
+            String name = stmt.s("name") != null ? stmt.s("name") : indexName(db, table, stmt.l("elements"));
+            return Outcome.ddl(Partitions.uniqueIndex(db, t, name, stmt.l("elements"), stmt.n("where"), stmt.b("nulls-not-distinct")));
+        }
         String name = stmt.s("name");
         if (name != null && stmt.b("if-not-exists") && relationExists(db, name)) return Outcome.ddl(db);
         if (name != null && relationExists(db, name)) throw SqlErr.of("42P07", "relation \"%s\" already exists", name);
@@ -534,6 +538,8 @@ public final class Engine {
         t.fks = foreignKeys(db, table, columns, colIndex, uniques, colDefs, constraints);
         t.checks = checkConstraints(db, table, columns, colDefs, constraints);
         t.generated = generatedFns(db, t);
+        t.partitionBy = stmt.m("partition-by");
+        if (t.partitionBy != null) { t.routing = Partitions.routing(db, t); t.partitionsKey = new Object(); }
         t.schemaKey = Table.schemaKey(table, columns, uniques);
         return Outcome.ddl(db.putTable(table, t));
     }
@@ -562,6 +568,17 @@ public final class Engine {
     }
 
     static Outcome dropTable(Db db, M stmt) {
+        // a partitioned table goes with its partitions, and a partition with its rows
+        Db before = db;
+        List<String> tables = Partitions.withDescendants(db, stmt.l("tables"));
+        stmt = stmt.with("tables", tables);
+        db = Partitions.removeRows(db, tables);
+        Outcome o = dropTables(db, stmt);
+        o.db = Partitions.afterDrop(before, o.db, new HashSet<>(tables));
+        return o;
+    }
+
+    static Outcome dropTables(Db db, M stmt) {
         List<String> tables = stmt.l("tables");
         for (String n : tables) if (db.view(n) != null) throw SqlErr.of("42809", "\"%s\" is not a table", n);
         if (!stmt.b("if-exists")) for (String n : tables) if (db.table(n) == null) throw SqlErr.of("42P01", "table \"%s\" does not exist", n);
@@ -637,6 +654,8 @@ public final class Engine {
                 Column col = t.columns.get(i);
                 row[i] = checkNotNull(t, col, Values.coerce(t.generated[i].ev(row, c), col.type, col.args));
             }
+        if (t.routing != null && !Boolean.TRUE.equals(t.routing.ev(row, c)))
+            throw SqlErr.of("23514", "no partition of relation \"%s\" found for row", Names.bare(t.name));
         for (Check k : t.checks)
             if (Boolean.FALSE.equals(k.f.ev(row, c)))
                 throw SqlErr.of("23514", "new row for relation \"%s\" violates check constraint \"%s\"", t.name, k.name);
@@ -651,6 +670,9 @@ public final class Engine {
             Column col = t.columns.get(i);
             row[i] = planned[i] == Planner.DEFAULT ? defaultValue(col, defaults[i], c) : assign(col, (X) planned[i], c, source);
         }
+        // postgres routes a row to its partition before checking it
+        if (t.routing != null && !Boolean.TRUE.equals(t.routing.ev(row, c)))
+            throw SqlErr.of("23514", "no partition of relation \"%s\" found for row", Names.bare(t.name));
         for (int i = 0; i < n; i++) if (t.columns.get(i).generated == null) checkNotNull(t, t.columns.get(i), row[i]);
         return checkRow(t, row, c);
     }
@@ -717,6 +739,7 @@ public final class Engine {
             Object[] planned = plan.rows.get(0);
             for (Object[] r : Query.run(db, plan.select, c)) newRows.add(buildRow(t, planned, plan.defaults, c, r));
         } else for (Object[] planned : plan.rows) newRows.add(buildRow(t, planned, plan.defaults, c, Ctx.NO_ROW));
+        checkPartition(plan.partitionCheck, plan.partitionName, newRows, c);
         Table nt;
         List<Object[]> written, replaced;
         if (plan.conflict != null) {
@@ -736,6 +759,14 @@ public final class Engine {
         o.updateCount = written.size();
         if (plan.outs != null) o.result = Result.of(plan.outs, Query.outputValues(plan.outs, written, c));
         return o;
+    }
+
+    /** rows written through a partition must belong to it */
+    static void checkPartition(Ex check, String partition, List<Object[]> rows, Ctx c) {
+        if (check == null) return;
+        for (Object[] r : rows)
+            if (!Boolean.TRUE.equals(check.ev(r, c)))
+                throw SqlErr.of("23514", "new row for relation \"%s\" violates partition constraint", Names.bare(partition));
     }
 
     // update / delete / truncate
@@ -776,6 +807,7 @@ public final class Engine {
             oldRows.add(old);
             newRows.add(applyAssignments(t, old, plan.assignments, plan.defaults, c, (Object[]) m[1]));
         }
+        checkPartition(plan.partitionCheck, plan.partitionName, newRows, c);
         // like postgres, the new row versions go to the end of the heap
         int start = t.rows.count();
         Table nt = t.copy();
@@ -850,6 +882,7 @@ public final class Engine {
     }
 
     static Outcome truncateTables(Db db, List<String> tables, boolean restartIdentity) {
+        db = Partitions.removeRows(db, tables);
         for (String n : tables) {
             Table t = db.table(n);
             Table nt = t.copy();
@@ -1137,6 +1170,7 @@ public final class Engine {
         t.fks = fks;
         t.checks = checks;
         t.generated = generatedFns(db, t);
+        t.routing = t.partitionBy != null && t.partitionOf == null ? Partitions.routing(db, t) : null;
         t.schemaKey = Table.schemaKey(name, t.columns, uniques);
         PMap tables = mapTables(db, other -> {
             boolean any = false;
@@ -1545,6 +1579,8 @@ public final class Engine {
         findTable(db, table);
         for (M a : stmt.<M>l("actions")) {
             Table t = findTable(db, table);
+            if (a.s("action").equals("attach-partition")) { db = Partitions.attach(db, t, a.s("child"), a.m("bound")); continue; }
+            if (t.partitionOf != null) { db = alterPartition(db, t, a, ctx); continue; }
             switch (a.s("action")) {
                 case "add-column": db = addColumn(db, t, a, ctx); break;
                 case "add-constraint": db = addConstraint(db, t, a.m("constraint"), ctx); break;
@@ -1561,6 +1597,31 @@ public final class Engine {
             }
         }
         return Outcome.ddl(db);
+    }
+
+    /** a partition's rows live in its root, so its constraints and defaults go there, limited to its rows */
+    static Db alterPartition(Db db, Table t, M a, Ctx ctx) {
+        Table root = Partitions.root(db, t);
+        switch (a.s("action")) {
+            case "add-constraint": {
+                M c = a.m("constraint");
+                String type = c.s("type");
+                if (type.equals("primary-key") || type.equals("unique")) {
+                    String bare = Names.bare(t.name);
+                    String name = c.has("name") ? c.s("name") : type.equals("primary-key") ? bare + "_pkey" : bare + "_" + String.join("_", c.<String>l("columns")) + "_key";
+                    return Partitions.uniqueIndex(db, t, sibling(t.name, name), mapv(c.<String>l("columns"), col -> M.of("column", col)), null, c.b("nulls-not-distinct"));
+                }
+                if (type.equals("check")) return addConstraint(db, root, c.with("expr", Partitions.guarded(db, t, c.n("expr"))), ctx);
+                return addConstraint(db, root, c, ctx);
+            }
+            case "set-default": {
+                Column col = root.col(a.s("column")) == null ? null : root.columns.get(root.col(a.s("column")));
+                return col != null && col.dflt == null && col.sequence == null ? setDefault(db, root, a, ctx) : db;
+            }
+            // the root's columns decide
+            case "not-null": case "replica-identity": return db;
+            default: throw SqlErr.unsupported("ALTER TABLE action %s on a partition", a.s("action"));
+        }
     }
 
     static Outcome renameEnumValue(Db db, M stmt) {
@@ -1754,8 +1815,12 @@ public final class Engine {
                 M m = new M(stmt);
                 m.put("table", rel.apply(stmt.s("table")));
                 m.put("orig", stmt);
+                Table target = db.table(m.s("table"));
+                if (target != null && target.partitionOf != null) Partitions.rewriteDml(db, m, target);
                 return m;
             }
+            case "create-partition":
+                return stmt.with("table", Names.creationName(db, stmt.s("table"))).with("parent", rel.apply(stmt.s("parent")));
             case "drop-table": case "drop-view": case "truncate":
                 return stmt.with("tables", mapv(stmt.<String>l("tables"), rel::apply));
             case "create-table": {
@@ -1792,6 +1857,7 @@ public final class Engine {
                     case "add-constraint" -> a.with("constraint", fkRef(db, t, a.m("constraint")));
                     case "add-column" -> a.with("column", resolveColumn(db, t, a.m("column")));
                     case "alter-type" -> a.with("type", Planner.resolveType(db, (Type) a.get("type")));
+                    case "attach-partition" -> a.with("child", rel.apply(a.s("child")));
                     default -> a;
                 });
                 return stmt.with("table", t).with("actions", actions);
@@ -2065,6 +2131,7 @@ public final class Engine {
                 case "drop-view": return dropView(db, stmt);
                 case "create-table-as": return createTableAs(db, stmt, c);
                 case "refresh-matview": return refreshMatview(db, stmt, c);
+                case "create-partition": return Partitions.create(db, stmt);
                 case "create-schema": return createSchema(db, stmt, c);
                 case "drop-schema": return dropSchema(db, stmt);
                 case "rename-schema": return renameSchema(db, stmt);
