@@ -26,12 +26,15 @@ public final class Values {
     /** enum labels of the db being executed against: name -> label -> position */
     public static final ThreadLocal<Map<String, Map<String, Integer>>> ENUMS = ThreadLocal.withInitial(Map::of);
 
+    /** clojure's BigInt (a literal like 1N), recognized by name so pg-tester needs no clojure classes */
+    static boolean isClojureBigInt(Object v) { return v != null && "clojure.lang.BigInt".equals(v.getClass().getName()); }
+
     public static Type valueType(Object v) {
         if (v == null) return Type.UNKNOWN;
         if (v instanceof Integer) return Type.INT4;
         if (v instanceof Short || v instanceof Byte) return Type.INT2;
         if (v instanceof Long) return Type.INT8;
-        if (v instanceof BigDecimal || v instanceof BigInteger || v instanceof clojure.lang.BigInt) return Type.NUMERIC;
+        if (v instanceof BigDecimal || v instanceof BigInteger || isClojureBigInt(v)) return Type.NUMERIC;
         if (v instanceof Double) return Type.FLOAT8;
         if (v instanceof Float) return Type.FLOAT4;
         if (v instanceof String) return Type.VARCHAR;
@@ -82,7 +85,7 @@ public final class Values {
         else if (v instanceof Double || v instanceof Float) n = BigDecimal.valueOf(((Number) v).doubleValue()).setScale(0, RoundingMode.HALF_EVEN).toBigInteger();
         else if (v instanceof Integer || v instanceof Long || v instanceof Short || v instanceof Byte) n = BigInteger.valueOf(((Number) v).longValue());
         else if (v instanceof BigInteger b) n = b;
-        else if (v instanceof clojure.lang.BigInt b) n = b.toBigInteger();
+        else if (isClojureBigInt(v)) n = new BigInteger(v.toString());
         else if (v instanceof Boolean b) n = b ? BigInteger.ONE : BigInteger.ZERO;
         else throw mismatch(t, v);
         long lo, hi;
@@ -102,7 +105,7 @@ public final class Values {
         } else if (v instanceof Double || v instanceof Float) d = BigDecimal.valueOf(((Number) v).doubleValue());
         else if (v instanceof Integer || v instanceof Long || v instanceof Short || v instanceof Byte) d = BigDecimal.valueOf(((Number) v).longValue());
         else if (v instanceof BigInteger b) d = new BigDecimal(b);
-        else if (v instanceof clojure.lang.BigInt b) d = new BigDecimal(b.toBigInteger());
+        else if (isClojureBigInt(v)) d = new BigDecimal(v.toString());
         else throw mismatch(Type.NUMERIC, v);
         if (d.scale() < 0) d = d.setScale(0);
         if (args != null && args.length > 0) {
@@ -172,6 +175,7 @@ public final class Values {
     }
 
     private static final Pattern DATE_SPACE = Pattern.compile("^(\\d{4}-\\d{2}-\\d{2}) ");
+    private static final Pattern OFFSET_SPACE = Pattern.compile("(T[\\d:.]+)\\s+([+-]\\d{2}(?::?\\d{2})?)$");
     private static final Pattern SHORT_OFFSET = Pattern.compile("(T[\\d:.]+[+-]\\d{2})$");
 
     private static final Map<String, Integer> ZONE_ABBREVIATIONS = Map.ofEntries(
@@ -211,6 +215,7 @@ public final class Values {
     static Object parseDatetime(Type t, String s0) {
         String s = s0.trim();
         s = DATE_SPACE.matcher(s).replaceFirst("$1T");
+        s = OFFSET_SPACE.matcher(s).replaceFirst("$1$2");
         s = SHORT_OFFSET.matcher(s).replaceAll("$1:00");
         Object written = parseWrittenDatetime(s);
         if (written != null) return written;

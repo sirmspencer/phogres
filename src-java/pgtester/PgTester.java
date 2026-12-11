@@ -65,6 +65,77 @@ public final class PgTester {
 
     public static void dropDb(String name) { REGISTRY.remove(name); }
 
+    // restoring pg_dump scripts
+
+    /** statements in a pg_dump script that change nothing a test can observe */
+    private static final java.util.regex.Pattern RESTORE_IGNORED = java.util.regex.Pattern.compile(
+        "(?is)(?:(?:create|alter|drop)\\s+database\\b.*"
+            + "|(?!.*\\srename\\s).*\\sowner\\s+to\\s+\\S+"
+            + "|(?:grant|revoke|comment\\s+on|security\\s+label|alter\\s+default\\s+privileges)\\b.*"
+            + "|(?:create|alter|drop)\\s+extension\\b.*"
+            + "|select\\s+(?:pg_catalog\\.)?set_config\\s*\\(.*"
+            + "|alter\\s+table\\s+.*\\s(?:enable|disable|force|no\\s+force)\\s+row\\s+level\\s+security"
+            + "|(?:create|alter|drop)\\s+policy\\b.*"
+            + "|alter\\s+index\\s+.*\\sattach\\s+partition\\b.*)");
+
+    /** routines pg-tester cannot run; calling one fails later with "does not exist" */
+    private static final java.util.regex.Pattern RESTORE_ROUTINE = java.util.regex.Pattern.compile(
+        "(?is)create\\s+(?:or\\s+replace\\s+)?(?:function|procedure|aggregate)\\b.*");
+
+    private static final java.util.regex.Pattern RESTORE_TRIGGER = java.util.regex.Pattern.compile(
+        "(?is)create\\s+(?:or\\s+replace\\s+)?(?:constraint\\s+)?(?:event\\s+)?trigger\\b.*");
+
+    /** partitioning is not modeled: a partition stays a table of its own, apart from its parent */
+    private static final java.util.regex.Pattern RESTORE_PARTITION = java.util.regex.Pattern.compile(
+        "(?is)alter\\s+table\\s+.*\\sattach\\s+partition\\b.*");
+
+    private static final java.util.regex.Pattern RESTORE_COPY = java.util.regex.Pattern.compile("(?is)copy\\s+.*\\sfrom\\s+stdin\\b.*");
+
+    /** runs a plain pg_dump script (pg_dump --schema-only, or --inserts for data) on con.
+     *  psql commands (\connect, \restrict) and statements that change nothing a test can
+     *  observe (database settings, ownership, grants, comments, extensions, row security)
+     *  are skipped. functions, procedures and aggregates are skipped because pg-tester cannot
+     *  run them; triggers are skipped with a warning on stderr, since without them writes
+     *  behave differently. a failing statement is named in the exception */
+    public static void restore(Connection con, String dump) throws SQLException {
+        StringBuilder sql = new StringBuilder();
+        for (String line : dump.split("\n", -1)) if (!line.startsWith("\\")) sql.append(line).append('\n');
+        try (Statement st = con.createStatement()) {
+            for (String stmt : Parser.splitStatements(sql.toString())) {
+                if (RESTORE_IGNORED.matcher(stmt).matches()) continue;
+                if (RESTORE_ROUTINE.matcher(stmt).matches()) {
+                    if (DEBUG) System.err.println("pg-tester restore: skipped " + firstLine(stmt));
+                    continue;
+                }
+                if (RESTORE_TRIGGER.matcher(stmt).matches()) {
+                    System.err.println("pg-tester restore: skipped a trigger, pg-tester cannot run it: " + firstLine(stmt));
+                    continue;
+                }
+                if (RESTORE_PARTITION.matcher(stmt).matches()) {
+                    System.err.println("pg-tester restore: skipped a partition attach, the partition stays a separate table: " + firstLine(stmt));
+                    continue;
+                }
+                if (RESTORE_COPY.matcher(stmt).matches())
+                    throw new SQLException("pg-tester restore does not read COPY data; dump with --schema-only or --inserts: " + firstLine(stmt), "0A000");
+                try {
+                    st.execute(stmt);
+                } catch (SQLException e) {
+                    throw new SQLException(e.getMessage() + "\n  in: " + stmt, e.getSQLState(), e);
+                }
+            }
+        }
+    }
+
+    /** restore on a connection from ds, closed afterwards */
+    public static void restore(DataSource ds, String dump) throws SQLException {
+        try (Connection con = ds.getConnection()) { restore(con, dump); }
+    }
+
+    private static String firstLine(String s) {
+        String t = s.strip().replaceAll("\\s+", " ");
+        return t.length() > 120 ? t.substring(0, 120) + "..." : t;
+    }
+
     // urls
 
     public static final String URL_PREFIX = "jdbc:pg-tester";
@@ -199,6 +270,26 @@ public final class PgTester {
     }
 
     static SQLException sql(SqlErr e) { return e.toSql(); }
+
+    /** PG_TESTER_DEBUG=true prints each failing statement's sql to stderr. parameter
+     *  values are left out, since they may hold real data */
+    static final boolean DEBUG = Set.of("true", "1").contains(String.valueOf(System.getenv("PG_TESTER_DEBUG")).toLowerCase());
+
+    interface SqlCall<T> { T call() throws SQLException; }
+
+    /** f's result; with DEBUG on, a failure also prints the sql that caused it */
+    static <T> T logged(String sql, SqlCall<T> f) throws SQLException {
+        try {
+            return f.call();
+        } catch (SQLException e) {
+            if (DEBUG) logFailure(sql, e);
+            throw e;
+        }
+    }
+
+    static void logFailure(String sql, SQLException e) {
+        System.err.println("pg-tester: " + e.getSQLState() + " " + e.getMessage() + "\n  sql: " + sql);
+    }
 
     // arrays
 
@@ -696,7 +787,7 @@ public final class PgTester {
             this.conn = conn;
             this.sql = sql;
             this.returnKeys = returnKeys;
-            try { this.prepared = sql == null ? null : Parser.parse(sql); } catch (SqlErr e) { throw sql(e); }
+            this.prepared = sql == null ? null : logged(sql, () -> parse(sql));
             int n = prepared == null ? 0 : paramCount(prepared);
             params = new Object[n + 1];
             set = new boolean[n + 1];
@@ -864,7 +955,9 @@ public final class PgTester {
                     return new Done<>(d, acc);
                 });
             } catch (BatchFailure f) {
-                throw f.toSql();
+                SQLException e = f.toSql();
+                if (DEBUG) logFailure(f.sql, e);
+                throw e;
             } catch (SqlErr e) {
                 throw sql(e);
             }
@@ -893,13 +986,13 @@ public final class PgTester {
             return Math.max(0, current.updateCount);
         }
 
-        public boolean execute() throws SQLException { return run(prepared()); }
-        public ResultSet executeQuery() throws SQLException { return query(prepared()); }
-        public int executeUpdate() throws SQLException { return (int) runUpdate(prepared()); }
-        public long executeLargeUpdate() throws SQLException { return runUpdate(prepared()); }
-        public boolean execute(String s) throws SQLException { return run(parse(s)); }
-        public ResultSet executeQuery(String s) throws SQLException { return query(parse(s)); }
-        public int executeUpdate(String s) throws SQLException { return (int) runUpdate(parse(s)); }
+        public boolean execute() throws SQLException { return logged(sql, () -> run(prepared())); }
+        public ResultSet executeQuery() throws SQLException { return logged(sql, () -> query(prepared())); }
+        public int executeUpdate() throws SQLException { return logged(sql, () -> (int) runUpdate(prepared())); }
+        public long executeLargeUpdate() throws SQLException { return logged(sql, () -> runUpdate(prepared())); }
+        public boolean execute(String s) throws SQLException { return logged(s, () -> run(parse(s))); }
+        public ResultSet executeQuery(String s) throws SQLException { return logged(s, () -> query(parse(s))); }
+        public int executeUpdate(String s) throws SQLException { return logged(s, () -> (int) runUpdate(parse(s))); }
         public ResultSet getResultSet() { return current.rs; }
 
         /** describes parameters by the types postgres would infer for them */
@@ -929,7 +1022,7 @@ public final class PgTester {
         }
         public void clearParameters() { Arrays.fill(params, null); Arrays.fill(set, false); untyped.clear(); }
         public void addBatch() throws SQLException { addBatch(sql, prepared()); }
-        public void addBatch(String s) throws SQLException { addBatch(s, parse(s)); }
+        public void addBatch(String s) throws SQLException { logged(s, () -> { addBatch(s, parse(s)); return null; }); }
         public void clearBatch() { batch = new ArrayList<>(); }
         public int[] executeBatch() throws SQLException { return Arrays.stream(runBatch()).mapToInt(x -> (int) x).toArray(); }
         public long[] executeLargeBatch() throws SQLException { return runBatch(); }

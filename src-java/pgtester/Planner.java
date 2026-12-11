@@ -103,7 +103,7 @@ final class Planner {
     }
 
     static boolean subqueryNode(Object x) {
-        return x instanceof Node n && (n.is("subquery") || n.is("exists") || n.is("quantified"));
+        return x instanceof Node n && (n.is("subquery") || n.is("exists") || n.is("quantified") || n.is("row-subquery"));
     }
 
     static boolean containsSubquery(Object x) {
@@ -339,6 +339,7 @@ final class Planner {
                 return new X((r, c) -> !values.get(r, c).isEmpty(), Type.BOOL);
             }
             case "quantified": return compileQuantified(scope, e);
+            case "row-subquery": return compileRowSubquery(scope, e);
             case "array": {
                 List<Node> asts = (List<Node>) e.get(0);
                 List<X> xs = new ArrayList<>();
@@ -671,6 +672,37 @@ final class Planner {
                 }
             }
             return acc;
+        }, Type.BOOL);
+    }
+
+    /** a row compared with the single row a subquery returns. no row makes the comparison
+     *  null; more than one is an error, as for any subquery used as a value */
+    @SuppressWarnings("unchecked")
+    X compileRowSubquery(List<Entry> scope, Node e) {
+        String o = e.str(0);
+        List<Node> xs = (List<Node>) e.node(1).get(0);
+        Sub s = planSubquery(scope, (M) e.get(2));
+        int n = xs.size();
+        if (n != s.plan.outs.size()) throw SqlErr.of("42601", n < s.plan.outs.size() ? "subquery has too many columns" : "subquery has too few columns");
+        Ex[] fs = new Ex[n];
+        List<Node> mine = new ArrayList<>(), theirs = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            X x = compile(scope, xs.get(i));
+            fs[i] = x.f;
+            mine.add(refNode(i, x.type));
+            theirs.add(refNode(n + i, s.plan.outs.get(i).type));
+        }
+        Node test = Parser.rowCmp(o, Node.of("row", mine), Node.of("row", theirs));
+        Ex t = new Planner(db, paramTypes).compile(List.of(), test).f;
+        Rows values = s.values;
+        return new X((r, c) -> {
+            List<Object[]> rows = values.get(r, c);
+            if (rows.isEmpty()) return null;
+            if (rows.size() > 1) throw SqlErr.of("21000", "more than one row returned by a subquery used as an expression");
+            Object[] both = new Object[2 * n];
+            for (int i = 0; i < n; i++) both[i] = fs[i].ev(r, c);
+            System.arraycopy(rows.get(0), 0, both, n, n);
+            return t.ev(both, c);
         }, Type.BOOL);
     }
 
@@ -2792,7 +2824,7 @@ final class Planner {
             if (idx == null) throw SqlErr.of("42703", "column \"%s\" of relation \"%s\" does not exist", colName, t.name);
             if (e.is("default")) p.assignments.add(new Object[]{idx, DEFAULT});
             else {
-                if ("always".equals(t.columns.get(idx).identity)) throw SqlErr.of("428C9", "column \"%s\" can only be updated to DEFAULT", colName);
+                if (t.columns.get(idx).writesDefaultOnly()) throw SqlErr.of("428C9", "column \"%s\" can only be updated to DEFAULT", colName);
                 p.assignments.add(new Object[]{idx, compile(scope, e)});
             }
         }
@@ -2850,7 +2882,7 @@ final class Planner {
                 Column col = cols.get(idx);
                 if (e == null || e.is("default")) planned[idx] = DEFAULT;
                 else {
-                    if ("always".equals(col.identity)) throw SqlErr.of("428C9", "cannot insert a non-DEFAULT value into column \"%s\"", col.name);
+                    if (col.writesDefaultOnly()) throw SqlErr.of("428C9", "cannot insert a non-DEFAULT value into column \"%s\"", col.name);
                     if (e.is("slot")) {
                         int i = (Integer) e.get(0);
                         planned[idx] = new X((r, c) -> r[i], (Type) e.get(1));
@@ -2926,7 +2958,7 @@ final class Planner {
             if (idx == null) throw SqlErr.of("42703", "column \"%s\" of relation \"%s\" does not exist", colName, stmt.s("table"));
             Column col = t.columns.get(idx);
             if (e.is("default")) p.assignments.add(new Object[]{idx, DEFAULT});
-            else if ("always".equals(col.identity)) throw SqlErr.of("428C9", "column \"%s\" can only be updated to DEFAULT", colName);
+            else if (col.writesDefaultOnly()) throw SqlErr.of("428C9", "column \"%s\" can only be updated to DEFAULT", colName);
             else p.assignments.add(new Object[]{idx, compile(scope, e)});
         }
         p.defaults = defaults(t);

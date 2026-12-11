@@ -87,7 +87,7 @@ public final class Type {
             {"int", "int4"}, {"integer", "int4"}, {"int4", "int4"}, {"serial", "int4"}, {"serial4", "int4"},
             {"bigint", "int8"}, {"int8", "int8"}, {"bigserial", "int8"}, {"serial8", "int8"},
             {"numeric", "numeric"}, {"decimal", "numeric"}, {"real", "float4"}, {"float4", "float4"},
-            {"double precision", "float8"}, {"float8", "float8"}, {"float", "float8"}, {"text", "text"}, {"regclass", "text"},
+            {"double precision", "float8"}, {"float8", "float8"}, {"float", "float8"}, {"text", "text"}, {"regclass", "text"}, {"regconfig", "text"},
             {"varchar", "varchar"}, {"character varying", "varchar"}, {"char", "bpchar"}, {"character", "bpchar"}, {"bpchar", "bpchar"},
             {"boolean", "bool"}, {"bool", "bool"}, {"uuid", "uuid"}, {"timestamp", "timestamp"}, {"timestamp without time zone", "timestamp"},
             {"timestamptz", "timestamptz"}, {"timestamp with time zone", "timestamptz"}, {"date", "date"},

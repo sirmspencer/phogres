@@ -1,12 +1,5 @@
 package pgtester;
 
-import clojure.lang.IEditableCollection;
-import clojure.lang.IPersistentMap;
-import clojure.lang.ITransientMap;
-import clojure.lang.ITransientVector;
-import clojure.lang.PersistentArrayMap;
-import clojure.lang.PersistentHashMap;
-import clojure.lang.PersistentVector;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -57,8 +50,8 @@ public final class Engine {
 
     static Type enumBase(Type t) { return t.isArray() ? t.elem : t; }
 
-    static IPersistentMap mapTables(Db db, Function<Table, Table> f) {
-        IPersistentMap out = db.tables;
+    static PMap mapTables(Db db, Function<Table, Table> f) {
+        PMap out = db.tables;
         for (Table t : db.tableList()) {
             Table n = f.apply(t);
             if (n != t) out = out.assoc(t.name, n);
@@ -73,7 +66,7 @@ public final class Engine {
         if (rows.isEmpty()) return uniques;
         List<Unique> out = new ArrayList<>(uniques.size());
         for (Unique u : uniques) {
-            ITransientMap m = (ITransientMap) ((IEditableCollection) u.index).asTransient();
+            PMap.Builder m = u.index.asTransient();
             int pos = start;
             for (Object[] row : rows) {
                 Object k = u.key(row);
@@ -83,7 +76,7 @@ public final class Engine {
                 }
                 pos++;
             }
-            out.add(u.withIndex((IPersistentMap) m.persistent()));
+            out.add(u.withIndex(m.persistent()));
         }
         return out;
     }
@@ -92,22 +85,22 @@ public final class Engine {
         if (rows.isEmpty()) return uniques;
         List<Unique> out = new ArrayList<>(uniques.size());
         for (Unique u : uniques) {
-            ITransientMap m = (ITransientMap) ((IEditableCollection) u.index).asTransient();
+            PMap.Builder m = u.index.asTransient();
             for (Object[] row : rows) {
                 Object k = u.key(row);
                 if (k != null) m = m.without(k);
             }
-            out.add(u.withIndex((IPersistentMap) m.persistent()));
+            out.add(u.withIndex(m.persistent()));
         }
         return out;
     }
 
-    static List<Unique> emptyIndexes(List<Unique> us) { return mapv(us, u -> u.withIndex(PersistentHashMap.EMPTY)); }
+    static List<Unique> emptyIndexes(List<Unique> us) { return mapv(us, u -> u.withIndex(PMap.EMPTY)); }
 
     /** builds a unique constraint's index over every row */
-    static Unique indexAll(Unique u, PersistentVector rows) {
+    static Unique indexAll(Unique u, PVec rows) {
         try {
-            Unique e = u.withIndex(PersistentHashMap.EMPTY);
+            Unique e = u.withIndex(PMap.EMPTY);
             List<Object[]> all = new ArrayList<>(rows.count());
             for (Object r : rows) all.add((Object[]) r);
             return indexRows(List.of(e), all, 0).get(0);
@@ -117,7 +110,7 @@ public final class Engine {
         }
     }
 
-    static PersistentVector deleteAt(PersistentVector rows, int[] positions, List<Object[]> extra) {
+    static PVec deleteAt(PVec rows, int[] positions, List<Object[]> extra) {
         return Table.replace(rows, positions, extra);
     }
 
@@ -165,6 +158,7 @@ public final class Engine {
             if ("unique".equals(c.s("type"))) {
                 Unique u = new Unique();
                 u.columns = c.l("columns");
+                u.nullsNotDistinct = c.b("nulls-not-distinct");
                 u.name = c.has("name") ? c.s("name") : table + "_" + String.join("_", u.columns) + "_key";
                 out.add(u);
             }
@@ -333,7 +327,7 @@ public final class Engine {
         for (Table t : db.tableList()) for (Column c : t.columns) if (user == null) user = uses.apply(c);
         if (user != null && !stmt.b("cascade")) throw SqlErr.of("2BP01", "cannot drop sequence %s because other objects depend on it", user);
         // CASCADE drops the column defaults that use the sequence
-        IPersistentMap tables = mapTables(db, t -> {
+        PMap tables = mapTables(db, t -> {
             boolean any = false;
             for (Column c : t.columns) if (uses.apply(c) != null) any = true;
             if (!any) return t;
@@ -381,6 +375,7 @@ public final class Engine {
         Unique u = new Unique();
         u.name = def.s("name");
         u.indexOnly = true;
+        u.nullsNotDistinct = def.b("nulls-not-distinct");
         Planner p = new Planner(db, null);
         if (plain) {
             u.columns = mapv(elements, e -> e.s("column"));
@@ -487,7 +482,8 @@ public final class Engine {
     }
 
     static Column column(M c) {
-        return new Column(c.s("name"), (Type) c.get("type"), (int[]) c.get("args"), c.b("not-null"), c.n("default"), c.s("sequence"), c.s("identity"));
+        return new Column(c.s("name"), (Type) c.get("type"), (int[]) c.get("args"), c.b("not-null"), c.n("default"), c.s("sequence"), c.s("identity"),
+            c.n("generated"));
     }
 
     static String sequenceTypeName(Type t) { return t == Type.INT2 ? "smallint" : t == Type.INT4 ? "integer" : "bigint"; }
@@ -533,10 +529,11 @@ public final class Engine {
         t.name = table;
         t.columns = columns;
         t.colIndex = colIndex;
-        t.rows = PersistentVector.EMPTY;
+        t.rows = PVec.EMPTY;
         t.uniques = uniques;
         t.fks = foreignKeys(db, table, columns, colIndex, uniques, colDefs, constraints);
         t.checks = checkConstraints(db, table, columns, colDefs, constraints);
+        t.generated = generatedFns(db, t);
         t.schemaKey = Table.schemaKey(table, columns, uniques);
         return Outcome.ddl(db.putTable(table, t));
     }
@@ -580,7 +577,7 @@ public final class Engine {
         }
         // CASCADE drops the referencing constraints, not the referencing tables
         Db d1 = db.withTables(Db.without(db.tables, tables));
-        IPersistentMap ts = mapTables(d1, t -> {
+        PMap ts = mapTables(d1, t -> {
             boolean any = false;
             for (Fk fk : t.fks) if (dropped.contains(fk.refTable)) any = true;
             if (!any) return t;
@@ -589,9 +586,9 @@ public final class Engine {
             return n;
         });
         // serial sequences and indexes belong to their table
-        IPersistentMap sqs = db.sequences;
+        PMap sqs = db.sequences;
         for (Sequence s : db.sequenceList()) if (s.ownedBy != null && dropped.contains(s.ownedBy.get(0))) sqs = sqs.without(s.name);
-        IPersistentMap ixs = db.indexes;
+        PMap ixs = db.indexes;
         for (M ix : db.indexList()) if (dropped.contains(ix.s("table"))) ixs = ixs.without(ix.s("name"));
         return Outcome.ddl(d1.withTables(ts).withSequences(sqs).withIndexes(ixs));
     }
@@ -620,7 +617,26 @@ public final class Engine {
         return v;
     }
 
+    /** compiles each generated column's expression over the table's row */
+    static Ex[] generatedFns(Db db, Table t) {
+        Ex[] out = null;
+        for (int i = 0; i < t.columns.size(); i++) {
+            Node g = t.columns.get(i).generated;
+            if (g == null) continue;
+            if (out == null) out = new Ex[t.columns.size()];
+            out[i] = new Planner(db, null).compile(Planner.tableScope(t, t.name), g).f;
+        }
+        return out;
+    }
+
+    /** computes the generated columns of row from its other columns, then checks the row's constraints */
     static Object[] checkRow(Table t, Object[] row, Ctx c) {
+        if (t.generated != null)
+            for (int i = 0; i < row.length; i++) {
+                if (t.generated[i] == null) continue;
+                Column col = t.columns.get(i);
+                row[i] = checkNotNull(t, col, Values.coerce(t.generated[i].ev(row, c), col.type, col.args));
+            }
         for (Check k : t.checks)
             if (Boolean.FALSE.equals(k.f.ev(row, c)))
                 throw SqlErr.of("23514", "new row for relation \"%s\" violates check constraint \"%s\"", t.name, k.name);
@@ -635,7 +651,7 @@ public final class Engine {
             Column col = t.columns.get(i);
             row[i] = planned[i] == Planner.DEFAULT ? defaultValue(col, defaults[i], c) : assign(col, (X) planned[i], c, source);
         }
-        for (int i = 0; i < n; i++) checkNotNull(t, t.columns.get(i), row[i]);
+        for (int i = 0; i < n; i++) if (t.columns.get(i).generated == null) checkNotNull(t, t.columns.get(i), row[i]);
         return checkRow(t, row, c);
     }
 
@@ -645,14 +661,14 @@ public final class Engine {
             int idx = (Integer) a[0];
             Column col = t.columns.get(idx);
             Object v = a[1] == Planner.DEFAULT ? defaultValue(col, defaults[idx], c) : assign(col, (X) a[1], c, erow);
-            r[idx] = checkNotNull(t, col, v);
+            r[idx] = col.generated != null ? v : checkNotNull(t, col, v);
         }
         return checkRow(t, r, c);
     }
 
     /** inserts rows one at a time, resolving arbiter conflicts by skipping or updating the existing row */
     static Object[] upsert(Table t, ConflictPlan cp, X[] defaults, List<Object[]> newRows, Ctx c) {
-        PersistentVector rows = t.rows;
+        PVec rows = t.rows;
         List<Unique> uniques = t.uniques;
         List<Object[]> written = new ArrayList<>(), replaced = new ArrayList<>();
         Set<Integer> touched = new HashSet<>();
@@ -666,7 +682,7 @@ public final class Engine {
             }
             if (pos == null) {
                 int at = rows.count();
-                rows = rows.cons(row);
+                rows = rows.conj(row);
                 uniques = indexRows(uniques, java.util.Collections.singletonList(row), at);
                 written.add(row);
                 touched.add(at);
@@ -679,7 +695,7 @@ public final class Engine {
             if (cp.pred != null && !Boolean.TRUE.equals(cp.pred.ev(combined, c))) continue;
             Object[] updated = applyAssignments(t, existing, cp.assignments, defaults, c, combined);
             int at = rows.count();
-            rows = rows.assocN(pos, null).cons(updated);
+            rows = rows.assocN(pos, null).conj(updated);
             uniques = indexRows(unindexRows(uniques, java.util.Collections.singletonList(existing)), java.util.Collections.singletonList(updated), at);
             written.add(updated);
             replaced.add(existing);
@@ -837,7 +853,7 @@ public final class Engine {
         for (String n : tables) {
             Table t = db.table(n);
             Table nt = t.copy();
-            nt.rows = PersistentVector.EMPTY;
+            nt.rows = PVec.EMPTY;
             nt.uniques = emptyIndexes(t.uniques);
             db = db.putTable(n, nt);
             if (restartIdentity)
@@ -904,7 +920,7 @@ public final class Engine {
     /** carries out one foreign key's action for parent keys that disappeared */
     static Applied applyAction(Db db, String table, String op, Table child0, Fk fk, Set<List<Object>> gone, Map<List<Object>, Object[]> moved, Ctx c) {
         Table child = db.table(child0.name);
-        PersistentVector rows = child.rows;
+        PVec rows = child.rows;
         List<Integer> hitList = new ArrayList<>();
         for (int i = 0; i < rows.count(); i++) {
             Object[] r = (Object[]) rows.nth(i);
@@ -954,10 +970,8 @@ public final class Engine {
         List<Change> rewritten = new ArrayList<>();
         while (!queue.isEmpty()) {
             Change ch = queue.poll();
-            List<Object[]> refs = new ArrayList<>();
-            for (Table child : db.tableList()) for (Fk fk : child.fks) if (ch.table.equals(fk.refTable)) refs.add(new Object[]{child, fk});
-            for (Object[] ref : refs) {
-                Fk fk = (Fk) ref[1];
+            for (Db.Ref ref : db.referencedBy().getOrDefault(ch.table, List.of())) {
+                Fk fk = ref.fk();
                 Table parent = db.table(ch.table);
                 Set<List<Object>> gone = new HashSet<>();
                 for (Object[] r : ch.removed) {
@@ -968,7 +982,7 @@ public final class Engine {
                 Map<List<Object>, Object[]> moved = new HashMap<>();
                 if ("update".equals(ch.op))
                     for (int i = 0; i < ch.removed.size() && i < ch.added.size(); i++) moved.put(rowKey(ch.removed.get(i), fk.refIdxs), ch.added.get(i));
-                Applied a = applyAction(db, ch.table, ch.op, (Table) ref[0], fk, gone, moved, c);
+                Applied a = applyAction(db, ch.table, ch.op, db.table(ref.child()), fk, gone, moved, c);
                 db = a.db();
                 queue.addAll(a.follow());
                 rewritten.addAll(a.rewritten());
@@ -996,9 +1010,7 @@ public final class Engine {
 
     /** postgres checks foreign keys once the statement's rows are all written */
     static Outcome withForeignKeys(Outcome o, Ctx c) {
-        boolean any = false;
-        for (Table t : o.db.tableList()) if (!t.fks.isEmpty()) { any = true; break; }
-        if (any) {
+        if (!o.db.referencedBy().isEmpty()) {
             Object[] r = parentActions(o.db, o.changes, c);
             o.db = (Db) r[0];
             List<Change> all = new ArrayList<>(o.changes);
@@ -1021,7 +1033,7 @@ public final class Engine {
 
     /** mine's row changes since base applied on top of theirs. rows untouched by a side are the same object in all three */
     static Table mergeTable(Table b, Table m, Table t) {
-        PersistentVector baseRows = b.rows, myRows = m.rows, theirRows = t.rows;
+        PVec baseRows = b.rows, myRows = m.rows, theirRows = t.rows;
         int n = baseRows.count();
         if (!(Objects.equals(b.schemaKey, m.schemaKey) && Objects.equals(m.schemaKey, t.schemaKey)
             && b.columns.equals(m.columns) && m.columns.equals(t.columns)
@@ -1029,15 +1041,15 @@ public final class Engine {
             && names(b.fks).equals(names(m.fks)) && names(m.fks).equals(names(t.fks))
             && n <= myRows.count() && n <= theirRows.count()))
             throw conflict();
-        ITransientVector acc = (ITransientVector) theirRows.asTransient();
+        PVec.Builder acc = theirRows.asTransient();
         for (int i = 0; i < n; i++) {
             Object br = baseRows.nth(i), mr = myRows.nth(i);
             if (br == mr) continue;
             if (br == theirRows.nth(i)) acc = acc.assocN(i, mr);
             else throw conflict();
         }
-        for (int i = n; i < myRows.count(); i++) acc = (ITransientVector) acc.conj(myRows.nth(i));
-        PersistentVector rows = (PersistentVector) acc.persistent();
+        for (int i = n; i < myRows.count(); i++) acc = acc.conj(myRows.nth(i));
+        PVec rows = acc.persistent();
         Table out = t.copy();
         out.rows = rows;
         List<Object[]> all = new ArrayList<>(rows.count());
@@ -1046,7 +1058,7 @@ public final class Engine {
         return out;
     }
 
-    static IPersistentMap pick(IPersistentMap b, IPersistentMap m, IPersistentMap t) {
+    static PMap pick(PMap b, PMap m, PMap t) {
         if (b == m) return t;
         if (b == t) return m;
         if (m.equals(t)) return m;
@@ -1065,7 +1077,7 @@ public final class Engine {
             if (base.table(n) != mine.table(n)) mineChanged.add(n);
             if (base.table(n) != theirs.table(n)) theirsChanged.add(n);
         }
-        IPersistentMap tables = PersistentArrayMap.EMPTY;
+        PMap tables = PMap.EMPTY;
         for (String n : names) {
             Table b = base.table(n), m = mine.table(n), t = theirs.table(n);
             Table merged;
@@ -1124,8 +1136,9 @@ public final class Engine {
         t.uniques = uniques;
         t.fks = fks;
         t.checks = checks;
+        t.generated = generatedFns(db, t);
         t.schemaKey = Table.schemaKey(name, t.columns, uniques);
-        IPersistentMap tables = mapTables(db, other -> {
+        PMap tables = mapTables(db, other -> {
             boolean any = false;
             for (Fk fk : other.fks) if (name.equals(fk.refTable)) any = true;
             if (!any) return other;
@@ -1212,6 +1225,7 @@ public final class Engine {
         String name = t.name;
         M def = a.m("column");
         String colName = def.s("name");
+        if (def.has("generated")) throw SqlErr.unsupported("ADD COLUMN ... GENERATED ALWAYS AS");
         if (t.col(colName) != null) {
             if (a.b("if-not-exists")) return db;
             throw SqlErr.of("42701", "column \"%s\" of relation \"%s\" already exists", colName, name);
@@ -1228,16 +1242,16 @@ public final class Engine {
         X dflt = col.dflt == null ? null : new Planner(db, null).compile(List.of(), col.dflt);
         // existing rows get the default, evaluated once per row like postgres
         Ctx c = ctx.withDb(db);
-        ITransientVector rows = (ITransientVector) PersistentVector.EMPTY.asTransient();
+        PVec.Builder rows = PVec.EMPTY.asTransient();
         for (Object r : t.rows) {
-            if (r == null) { rows = (ITransientVector) rows.conj(null); continue; }
+            if (r == null) { rows = rows.conj(null); continue; }
             Object v = defaultValue(col, dflt, c);
             if (v == null && col.notNull) throw SqlErr.of("23502", "column \"%s\" of relation \"%s\" contains null values", colName, name);
-            rows = (ITransientVector) rows.conj(Ops.append((Object[]) r, v));
+            rows = rows.conj(Ops.append((Object[]) r, v));
         }
         Table nt = t.copy();
         nt.columns = plus(t.columns, col);
-        nt.rows = (PersistentVector) rows.persistent();
+        nt.rows = rows.persistent();
         db = rebuildTable(db, nt);
         List<M> constraints = new ArrayList<>();
         if (def.b("primary-key")) constraints.add(M.of("type", "primary-key", "columns", List.of(colName)));
@@ -1280,13 +1294,13 @@ public final class Engine {
         List<Column> cols = new ArrayList<>(t.columns);
         cols.remove(i);
         nt.columns = cols;
-        ITransientVector rows = (ITransientVector) PersistentVector.EMPTY.asTransient();
-        for (Object r : t.rows) rows = (ITransientVector) rows.conj(r == null ? null : cut((Object[]) r, i));
-        nt.rows = (PersistentVector) rows.persistent();
+        PVec.Builder rows = PVec.EMPTY.asTransient();
+        for (Object r : t.rows) rows = rows.conj(r == null ? null : cut((Object[]) r, i));
+        nt.rows = rows.persistent();
         nt.uniques = keep(t.uniques, u -> !droppedUniques.contains(u.name));
         nt.fks = keep(t.fks, fk -> !(fk.columns.contains(colName) || depends.test(fk)));
         nt.checks = keep(t.checks, k -> !readsColumn(k.expr, colName));
-        IPersistentMap tables = mapTables(db, other -> {
+        PMap tables = mapTables(db, other -> {
             boolean any = false;
             for (Fk fk : other.fks) if (depends.test(fk)) any = true;
             if (!any) return other;
@@ -1294,7 +1308,7 @@ public final class Engine {
             o.fks = keep(other.fks, fk -> !depends.test(fk));
             return o;
         });
-        IPersistentMap sqs = db.sequences;
+        PMap sqs = db.sequences;
         for (Sequence s : db.sequenceList()) if (List.of(name, colName).equals(s.ownedBy)) sqs = sqs.without(s.name);
         db = db.withTables(tables).withIndexes(Db.without(db.indexes, droppedIndexes)).withSequences(sqs);
         return rebuildTable(db, nt);
@@ -1327,7 +1341,8 @@ public final class Engine {
             return refRen.apply(x);
         });
         nt.checks = mapv(t.checks, k -> new Check(k.name, (Node) renameInAst(k.expr, from, to), k.f));
-        IPersistentMap tables = mapTables(db, other -> {
+        nt.columns = mapv(nt.columns, col -> col.generated == null ? col : col.withGenerated((Node) renameInAst(col.generated, from, to)));
+        PMap tables = mapTables(db, other -> {
             boolean any = false;
             for (Fk fk : other.fks) if (name.equals(fk.refTable)) any = true;
             if (!any) return other;
@@ -1335,7 +1350,7 @@ public final class Engine {
             o.fks = mapv(other.fks, refRen);
             return o;
         });
-        IPersistentMap ixs = db.indexes;
+        PMap ixs = db.indexes;
         for (M d : db.indexList()) {
             if (!name.equals(d.s("table"))) continue;
             M nd = new M(d);
@@ -1348,7 +1363,7 @@ public final class Engine {
             if (d.has("where")) nd.put("where", renameInAst(d.get("where"), from, to));
             ixs = ixs.assoc(d.s("name"), nd);
         }
-        IPersistentMap sqs = db.sequences;
+        PMap sqs = db.sequences;
         for (Sequence s : db.sequenceList())
             if (List.of(name, from).equals(s.ownedBy)) { Sequence x = s.copy(); x.ownedBy = List.of(name, to); sqs = sqs.assoc(s.name, x); }
         return rebuildTable(db.withTables(tables).withIndexes(ixs).withSequences(sqs), nt);
@@ -1364,7 +1379,7 @@ public final class Engine {
             return x;
         };
         Db d = db.withTables(db.tables.without(from));
-        IPersistentMap tables = mapTables(d, other -> {
+        PMap tables = mapTables(d, other -> {
             boolean any = false;
             for (Fk fk : other.fks) if (from.equals(fk.refTable)) any = true;
             if (!any) return other;
@@ -1372,13 +1387,13 @@ public final class Engine {
             o.fks = mapv(other.fks, refRen);
             return o;
         });
-        IPersistentMap ixs = db.indexes;
+        PMap ixs = db.indexes;
         for (M ix : db.indexList()) if (from.equals(ix.s("table"))) ixs = ixs.assoc(ix.s("name"), ix.with("table", to));
-        IPersistentMap sqs = db.sequences;
+        PMap sqs = db.sequences;
         for (Sequence s : db.sequenceList())
             if (s.ownedBy != null && from.equals(s.ownedBy.get(0))) { Sequence x = s.copy(); x.ownedBy = List.of(to, s.ownedBy.get(1)); sqs = sqs.assoc(s.name, x); }
         // views keep reading the table under its old name as an alias
-        IPersistentMap views = db.views;
+        PMap views = db.views;
         for (View v : db.viewList()) {
             M q = (M) Parser.transform(v.query, x -> {
                 if (x instanceof M m && from.equals(m.get("table")) && !m.containsKey("kind") && !m.containsKey("op")) {
@@ -1414,15 +1429,15 @@ public final class Engine {
                 throw SqlErr.of("42804", "column \"%s\" cannot be cast automatically to type %s", colName, type.pgName);
             convert = row -> Values.coerce(row[i], type, args);
         }
-        ITransientVector rows = (ITransientVector) PersistentVector.EMPTY.asTransient();
+        PVec.Builder rows = PVec.EMPTY.asTransient();
         for (Object r : t.rows) {
-            if (r == null) { rows = (ITransientVector) rows.conj(null); continue; }
+            if (r == null) { rows = rows.conj(null); continue; }
             Object[] row = ((Object[]) r).clone();
             row[i] = convert.apply((Object[]) r);
-            rows = (ITransientVector) rows.conj(row);
+            rows = rows.conj(row);
         }
         Table nt = t.copy();
-        nt.rows = (PersistentVector) rows.persistent();
+        nt.rows = rows.persistent();
         List<Column> cols = new ArrayList<>(t.columns);
         cols.set(i, nc);
         nt.columns = cols;
@@ -1474,7 +1489,7 @@ public final class Engine {
             for (Table other : db.tableList()) for (Fk fk : other.fks) if (depends.test(fk)) dependents = true;
             if (dependents && !a.b("cascade"))
                 throw SqlErr.of("2BP01", "cannot drop constraint %s on table %s because other objects depend on it", cName, name);
-            IPersistentMap tables = mapTables(db, other -> {
+            PMap tables = mapTables(db, other -> {
                 boolean any = false;
                 for (Fk fk : other.fks) if (depends.test(fk)) any = true;
                 if (!any) return other;
@@ -1541,6 +1556,7 @@ public final class Engine {
                 case "alter-type": db = alterColumnType(db, t, a, ctx); break;
                 case "set-default": db = setDefault(db, t, a, ctx); break;
                 case "not-null": db = setNotNull(db, t, a); break;
+                case "replica-identity": break;
                 default: throw SqlErr.unsupported("ALTER TABLE action %s", a.s("action"));
             }
         }
@@ -1559,15 +1575,15 @@ public final class Engine {
             List<Integer> idxs = new ArrayList<>();
             for (int i = 0; i < t.columns.size(); i++) if (name.equals(enumBase(t.columns.get(i).type).enumName)) idxs.add(i);
             if (idxs.isEmpty()) continue;
-            ITransientVector rows = (ITransientVector) PersistentVector.EMPTY.asTransient();
+            PVec.Builder rows = PVec.EMPTY.asTransient();
             for (Object r : t.rows) {
-                if (r == null) { rows = (ITransientVector) rows.conj(null); continue; }
+                if (r == null) { rows = rows.conj(null); continue; }
                 Object[] row = ((Object[]) r).clone();
                 for (int i : idxs) row[i] = swap.apply(row[i]);
-                rows = (ITransientVector) rows.conj(row);
+                rows = rows.conj(row);
             }
             Table nt = t.copy();
-            nt.rows = (PersistentVector) rows.persistent();
+            nt.rows = rows.persistent();
             db = rebuildTable(db, nt);
         }
         return Outcome.ddl(db);
@@ -1640,9 +1656,26 @@ public final class Engine {
         }
         Table nt = d.table(table).copy();
         nt.rows = Table.vec(rows);
+        if (stmt.b("matview")) nt.refreshQuery = stmt.m("query");
         Outcome o = Outcome.ddl(d.putTable(table, nt));
         o.updateCount = rows.size();
         return o;
+    }
+
+    /** a materialized view is a table filled from its query, refilled by REFRESH */
+    static Outcome refreshMatview(Db db, M stmt, Ctx c) {
+        Table t = findTable(db, stmt.s("table"));
+        if (t.refreshQuery == null) throw SqlErr.of("0A000", "\"%s\" is not a materialized view", t.name);
+        List<Object[]> rows = new ArrayList<>();
+        if (stmt.b("with-data")) {
+            Plan plan = new Planner(db, c.paramTypes).planQuery(t.refreshQuery);
+            List<Type> from = Query.outTypes(plan), to = mapv(t.columns, col -> col.type);
+            for (Object[] r : Query.run(db, plan, c)) rows.add(Query.conformRow(r, from, to));
+        }
+        Table nt = t.copy();
+        nt.rows = Table.vec(rows);
+        nt.uniques = indexRows(emptyIndexes(t.uniques), rows, 0);
+        return Outcome.ddl(db.putTable(t.name, nt));
     }
 
     static Outcome select(Db db, M stmt, Ctx c) {
@@ -1733,7 +1766,12 @@ public final class Engine {
                 m.put("constraints", mapv(stmt.<M>l("constraints"), c -> fkRef(db, t, c)));
                 return m;
             }
-            case "create-table-as": return stmt.with("table", Names.creationName(db, stmt.s("table")));
+            case "create-table-as": {
+                M m = stmt.with("table", Names.creationName(db, stmt.s("table")));
+                // a materialized view's query is kept for REFRESH, so it names its tables in full
+                return stmt.b("matview") ? m.with("query", qualifyTables(db, stmt.m("query"))) : m;
+            }
+            case "refresh-matview": return stmt.with("table", rel.apply(stmt.s("table")));
             case "create-sequence": case "create-type": return stmt.with("name", Names.creationName(db, stmt.s("name")));
             case "create-view": return stmt.with("name", Names.creationName(db, stmt.s("name"))).with("query", qualifyTables(db, stmt.m("query")));
             case "alter-sequence": return stmt.with("name", Names.resolveSequence(db, stmt.s("name")));
@@ -1774,36 +1812,36 @@ public final class Engine {
 
     /** db with relation keys mapped through f and type keys through ft, everywhere they are referenced */
     static Db rekeyDb(Db db, Function<String, String> f, Function<String, String> ft) {
-        IPersistentMap tables = PersistentArrayMap.EMPTY;
+        PMap tables = PMap.EMPTY;
         for (Table t : db.tableList()) {
             Table n = t.copy();
             n.name = f.apply(t.name);
             n.fks = mapv(t.fks, fk -> { Fk x = fk.copy(); x.refTable = f.apply(fk.refTable); return x; });
             n.uniques = mapv(t.uniques, u -> { if (!u.indexOnly) return u; Unique x = u.copy(); x.name = f.apply(u.name); return x; });
             n.columns = mapv(t.columns, c -> new Column(c.name, retype(c.type, ft), c.args, c.notNull, c.dflt,
-                c.sequence == null ? null : f.apply(c.sequence), c.identity));
+                c.sequence == null ? null : f.apply(c.sequence), c.identity, c.generated));
             tables = tables.assoc(n.name, n);
         }
-        IPersistentMap sequences = PersistentArrayMap.EMPTY;
+        PMap sequences = PMap.EMPTY;
         for (Sequence sq : db.sequenceList()) {
             Sequence x = sq.copy();
             x.name = f.apply(sq.name);
             if (sq.ownedBy != null) x.ownedBy = List.of(f.apply(sq.ownedBy.get(0)), sq.ownedBy.get(1));
             sequences = sequences.assoc(x.name, x);
         }
-        IPersistentMap indexes = PersistentArrayMap.EMPTY;
+        PMap indexes = PMap.EMPTY;
         for (M ix : db.indexList()) {
             String k = f.apply(ix.s("name"));
             indexes = indexes.assoc(k, ix.with("name", k).with("table", f.apply(ix.s("table"))));
         }
-        IPersistentMap views = PersistentArrayMap.EMPTY;
+        PMap views = PMap.EMPTY;
         for (View v : db.viewList()) {
             M q = (M) Parser.transform(v.query, x -> x instanceof M m && m.get("table") instanceof String t
                 && !m.containsKey("kind") && !m.containsKey("op") ? m.with("table", f.apply(t)) : x);
             String k = f.apply(v.name);
             views = views.assoc(k, new View(k, q, v.columns, mapv(v.types, t -> retype(t, ft)), mapv(v.depends, f::apply)));
         }
-        IPersistentMap types = PersistentArrayMap.EMPTY;
+        PMap types = PMap.EMPTY;
         for (Map.Entry<String, EnumDef> e : db.typeMap().entrySet()) types = types.assoc(ft.apply(e.getKey()), e.getValue());
         Db d = db.withTables(tables).withSequences(sequences).withIndexes(indexes).withViews(views).withTypes(types);
         for (Table t : new ArrayList<>(d.tableList())) d = rebuildTable(d, t);
@@ -1849,7 +1887,7 @@ public final class Engine {
         return Outcome.ddl(db);
     }
 
-    static List<String> inSchema(Db db, IPersistentMap m, String s) {
+    static List<String> inSchema(Db db, PMap m, String s) {
         List<String> out = new ArrayList<>();
         for (Object k : ((Map<?, ?>) m).keySet()) if (s.equals(Names.schemaOf((String) k))) out.add((String) k);
         return out;
@@ -1862,7 +1900,7 @@ public final class Engine {
         for (String s : stmt.<String>l("names")) {
             if (!db.schemas.contains(s)) continue;
             boolean any = false;
-            for (IPersistentMap m : List.of(db.tables, db.views, db.sequences, db.types, db.indexes)) if (!inSchema(db, m, s).isEmpty()) any = true;
+            for (PMap m : List.of(db.tables, db.views, db.sequences, db.types, db.indexes)) if (!inSchema(db, m, s).isEmpty()) any = true;
             if (any && !cascade) throw SqlErr.of("2BP01", "cannot drop schema %s because other objects depend on it", s);
             db = dropView(db, M.of("tables", inSchema(db, db.views, s), "if-exists", true, "cascade", true)).db;
             db = dropTable(db, M.of("tables", inSchema(db, db.tables, s), "if-exists", true, "cascade", true)).db;
@@ -2026,6 +2064,7 @@ public final class Engine {
                 case "create-view": return createView(db, stmt);
                 case "drop-view": return dropView(db, stmt);
                 case "create-table-as": return createTableAs(db, stmt, c);
+                case "refresh-matview": return refreshMatview(db, stmt, c);
                 case "create-schema": return createSchema(db, stmt, c);
                 case "drop-schema": return dropSchema(db, stmt);
                 case "rename-schema": return renameSchema(db, stmt);

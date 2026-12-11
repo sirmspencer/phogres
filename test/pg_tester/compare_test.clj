@@ -1688,3 +1688,148 @@
                         (jdbc/execute! con ["update event set published = true where id = ?" id])))))
             (run! deref))
        (jdbc/execute-one! con ["select count(*) filter (where published) as published from event"])))))
+
+(deftest row-expressions-order-and-group
+  ;; a row sorts and groups element by element; null elements sort last ascending
+  (same-steps
+   [["create table j (job int, kind text, name text, n int)"]
+    ["insert into j values (1, 'a', 'x', 1), (1, 'a', 'x', 2), (2, 'b', null, 3), (2, null, 'y', 4), (null, 'c', 'z', 5)"]
+    ["select n from j order by (job, kind, name), n"]
+    ["select n from j order by (job, kind, name) desc, n"]
+    ["select n from j order by (kind, job) nulls first, n"]
+    ["select n, count(*) over (partition by (job, kind, name)) from j order by n"]
+    ["select n, row_number() over (order by (job, name) desc) from j order by n"]
+    ["select distinct on ((job, kind, name)) n from j order by (job, kind, name), n"]
+    ["select array_agg(n order by (kind, name)) from j"]]))
+
+(deftest row-compared-with-subquery
+  ;; (a, b) = (select x, y ...) compares with the subquery's one row; no row gives null,
+  ;; more than one is an error
+  (same-steps
+   [["create table mismatch (job_id int, kind text, name text, reserved_at timestamptz, reserved_on text, seen_on text, seen_at timestamptz, mismatched boolean)"]
+    ["insert into mismatch (job_id, kind, name, reserved_at, reserved_on) values (1, 'device', 'dev-1', '2026-01-01T00:00:00Z', 'pod-a'), (2, 'device', 'dev-1', '2026-01-02T00:00:00Z', 'pod-a'), (3, 'device', 'dev-2', '2026-01-01T00:00:00Z', 'pod-b')"]
+    [(str "update mismatch set seen_on = 'pod-x', seen_at = cast('2026-01-03T00:00:00Z' as timestamptz), mismatched = reserved_on <> 'pod-x' "
+          "where (job_id, kind, name) = (select latest.job_id, latest.kind, latest.name from mismatch latest "
+          "where latest.kind = ? and latest.name = ? order by latest.reserved_at desc, latest.job_id limit 1) "
+          "and reserved_at <= cast('2026-01-03T00:00:00Z' as timestamptz) and (seen_at is null or seen_at <= cast('2026-01-03T00:00:00Z' as timestamptz)) "
+          "returning job_id, seen_on, mismatched")
+     "device" "dev-1"]
+    ["select job_id from mismatch where (kind, name) = (select kind, name from mismatch where job_id = 99)"]
+    ["select ((kind, name) = (select kind, name from mismatch where job_id = 99)) is null from mismatch where job_id = 1"]
+    ["select job_id from mismatch where (kind, name) = (select kind, name from mismatch) order by 1"]
+    ["select job_id from mismatch where (select kind, name from mismatch where job_id = 3) = (kind, name) order by 1"]
+    ["select job_id from mismatch where (job_id, name) < (select 2, 'dev-1') order by 1"]
+    ["select job_id from mismatch m where (m.kind, m.name) <> (select o.kind, o.name from mismatch o where o.job_id = m.job_id) order by 1"]
+    ["select job_id from mismatch where (kind, name) = (select kind from mismatch where job_id = 1)"]]))
+
+(deftest names-ending-in-as
+  ;; "daas (" must not read as "da" followed by "as ("
+  (same-steps
+   [["create table daas (id int, name text)"]
+    ["insert into daas values (1, 'x')"]
+    ["create table copy_as as select id from daas"]
+    ["select * from copy_as"]
+    ["create view view_as as select name from daas"]
+    ["select * from view_as"]]))
+
+(deftest enum-labels-with-spaces-and-quotes
+  (same-steps
+   [["create type spaced as enum ('Business Partner' , 'it''s',\n 'x,y')"]
+    ["select 'Business Partner'::spaced a, 'it''s'::spaced b, 'x,y'::spaced c"]
+    ["select 'Business'::spaced"]
+    ["create type trailing as enum ('a',)"]]))
+
+(deftest nulls-not-distinct
+  (same-steps
+   [["create table nnd (a int, b int, constraint nnd_uq unique nulls not distinct (a, b))"]
+    ["insert into nnd values (1, null)"]
+    ["insert into nnd values (1, null)"]
+    ["insert into nnd values (null, null)"]
+    ["insert into nnd values (null, null)"]
+    ["create table nndi (a int)"]
+    ["create unique index nndi_a on nndi (a) nulls not distinct"]
+    ["insert into nndi values (null)"]
+    ["insert into nndi values (null)"]
+    ["create table nd (a int)"]
+    ["create unique index nd_a on nd (a) nulls distinct"]
+    ["insert into nd values (null), (null)"]
+    ["select count(*) from nd"]]))
+
+(deftest timestamp-precision-and-offset-spacing
+  (same-steps
+   [["create table tsp (a timestamp(6) without time zone, b timestamp(3) with time zone)"]
+    ["insert into tsp values ('2023-05-11 07:32:24', '2023-05-11 07:32:24.421 +00:00')"]
+    ["select a, b from tsp"]
+    ["select '2023-05-11 07:32:24.421099 +02:00'::timestamptz = '2023-05-11 05:32:24.421099+00'::timestamptz"]]))
+
+(deftest replica-identity-is-accepted
+  (same-steps
+   [["create table ri (id int primary key)"]
+    ["alter table ri replica identity full"]
+    ["alter table ri replica identity using index ri_pkey"]
+    ["alter table ri replica identity default"]
+    ["insert into ri values (1)"]
+    ["select * from ri"]]))
+
+(deftest parenthesized-joins
+  ;; pg_dump writes view bodies with joins in parentheses
+  (same-steps
+   [["create table ja (id int, job int, at int)"]
+    ["create table jb (job int, name text)"]
+    ["create table jc (job int, n int)"]
+    ["insert into ja values (1, 10, 1), (2, 10, 2), (3, 20, 1), (4, 30, 5)"]
+    ["insert into jb values (10, 'x'), (20, 'y')"]
+    ["insert into jc values (10, 7)"]
+    ["select ja.id from (ja join (select job, max(at) as at from ja group by job) latest on ja.job = latest.job and ja.at = latest.at) order by ja.id"]
+    ["select ja.id, jb.name, jc.n from ((ja left join jb on ja.job = jb.job) left join jc on jc.job = ja.job) order by ja.id"]
+    ["select ja.id, jb.name from ja join (jb join jc on jb.job = jc.job) on ja.job = jb.job order by ja.id"]
+    ["select ja.id from ja, (jb cross join jc) where ja.job = jb.job order by ja.id"]
+    ["create view jv as select ja.id, jb.name from (ja join jb on ja.job = jb.job)"]
+    ["select * from jv order by id"]
+    ["update ja set at = 9 from (jb join jc on jb.job = jc.job) where ja.job = jb.job"]
+    ["delete from ja using (jb join jc on jb.job = jc.job) where ja.job = jb.job"]
+    ["select * from ja order by id"]]))
+
+(deftest materialized-views
+  (same-steps
+   [["create table mvt (job int, at int)"]
+    ["insert into mvt values (10, 1), (10, 2), (20, 5)"]
+    ["create materialized view mv as select job, max(at) as at from mvt group by job"]
+    ["select * from mv order by job"]
+    ["insert into mvt values (30, 7)"]
+    ["select * from mv order by job"]
+    ["create unique index mv_job on mv (job)"]
+    ["refresh materialized view mv"]
+    ["select * from mv order by job"]
+    ["refresh materialized view concurrently mv"]
+    ["select count(*) from mv"]
+    ["create materialized view mv_empty (j) as select job from mvt with no data"]
+    ["refresh materialized view mv_empty with data"]
+    ["select * from mv_empty order by j"]
+    ["refresh materialized view mvt"]
+    ["drop materialized view mv"]
+    ["drop materialized view if exists mv"]
+    ["select * from mv"]]))
+
+(deftest generated-columns
+  (same-steps
+   [["create table gen (quantity int, cost_per_unit numeric, total_cost numeric generated always as (round((quantity * cost_per_unit), 2)) stored not null, label text generated always as (upper(note)) stored, note text)"]
+    ["insert into gen (quantity, cost_per_unit, note) values (3, 1.555, 'a')"]
+    ["insert into gen values (2, 2.5, default, default, 'b')"]
+    ["insert into gen (quantity, cost_per_unit, total_cost) values (1, 1, 5)"]
+    ["insert into gen (quantity, cost_per_unit) values (null, 1)"]
+    ["select * from gen order by quantity"]
+    ["update gen set quantity = quantity + 10, note = 'z' where note = 'a' returning total_cost, label"]
+    ["update gen set total_cost = 1"]
+    ["update gen set total_cost = default where quantity = 2"]
+    ["insert into gen (quantity, cost_per_unit, note) values (4, 1, 'b') on conflict do nothing returning total_cost"]
+    ["alter table gen rename column quantity to qty"]
+    ["insert into gen (qty, cost_per_unit) values (5, 2) returning total_cost"]
+    ["select * from gen order by qty"]]))
+
+(deftest full-text-index-with-regconfig
+  (same-steps
+   [["create table fts (a text, b text)"]
+    ["create index fts_ftx on fts using gin (to_tsvector('simple'::regconfig, ((coalesce(a, ''::text) || ' '::text) || coalesce(b, ''::text))))"]
+    ["insert into fts values ('Hello World', null), ('other', 'thing')"]
+    ["select a from fts where to_tsvector('simple'::regconfig, a) @@ to_tsquery('simple', 'hello')"]]))

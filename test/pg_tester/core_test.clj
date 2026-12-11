@@ -178,3 +178,65 @@
                    (q ds "delete from t where id = 8")
                    (is (= "23503" (sql-state (.commit a))))
                    (is (empty? (q ds "select * from c"))))))))
+
+(def ^:private dump
+  "a small pg_dump script with made-up names, covering what restore skips and keeps"
+  (str "--\n-- PostgreSQL database dump\n--\n\n\\restrict Abc123\n\n"
+       "DROP DATABASE IF EXISTS shop;\n"
+       "CREATE DATABASE shop WITH TEMPLATE = template0 ENCODING = 'UTF8';\n"
+       "ALTER DATABASE shop OWNER TO owner_a;\n\n\\unrestrict Abc123\n\\connect shop\n\\restrict Abc123\n\n"
+       "SET statement_timeout = 0;\nSELECT pg_catalog.set_config('search_path', '', false);\n"
+       "CREATE SCHEMA sales;\nALTER SCHEMA sales OWNER TO owner_b;\n"
+       "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;\n"
+       "CREATE FUNCTION sales.estimate(query text) RETURNS integer\n    LANGUAGE plpgsql\n    AS $$\nBEGIN\nRETURN 1; -- a ; inside the body\nEND;\n$$;\n"
+       "ALTER FUNCTION sales.estimate(query text) OWNER TO owner_b;\n"
+       "CREATE TABLE sales.daas (\n    id uuid NOT NULL,\n    name character varying(80) NOT NULL\n);\n"
+       "ALTER TABLE sales.daas OWNER TO owner_b;\n"
+       "COMMENT ON TABLE sales.daas IS 'one row; per device';\n"
+       "CREATE SEQUENCE sales.daas_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;\n"
+       "ALTER SEQUENCE sales.daas_seq OWNER TO owner_b;\n"
+       "ALTER TABLE ONLY sales.daas\n    ADD CONSTRAINT daas_pk PRIMARY KEY (id);\n"
+       "ALTER TABLE ONLY sales.daas\n    ADD CONSTRAINT daas_uq UNIQUE NULLS NOT DISTINCT (name);\n"
+       "ALTER TABLE sales.daas ENABLE ROW LEVEL SECURITY;\n"
+       "GRANT SELECT ON TABLE sales.daas TO owner_c;\nREVOKE ALL ON SCHEMA public FROM PUBLIC;\n"
+       "ALTER DEFAULT PRIVILEGES FOR ROLE owner_b GRANT SELECT ON TABLES TO owner_c;\n"))
+
+(deftest restore-pg-dump
+  (let [ds (PgTester/dataSource)]
+    (PgTester/restore ds dump)
+    (testing "tables and constraints are created"
+      (jdbc/execute! ds ["insert into sales.daas values ('00000000-0000-0000-0000-000000000001', 'd1')"])
+      (is (thrown-with-msg? java.sql.SQLException #"duplicate key"
+                            (jdbc/execute! ds ["insert into sales.daas values ('00000000-0000-0000-0000-000000000002', 'd1')"]))))
+    (testing "functions are skipped, so calling one fails"
+      (is (thrown-with-msg? java.sql.SQLException #"does not exist"
+                            (jdbc/execute! ds ["select sales.estimate('x')"])))))
+  (testing "a trigger is skipped with a warning"
+    (let [err (java.io.ByteArrayOutputStream.)
+          saved System/err]
+      (System/setErr (java.io.PrintStream. err true))
+      (try
+        (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n")
+        (finally (System/setErr saved)))
+      (is (re-find #"skipped a trigger" (str err)))))
+  (testing "a partition attach is skipped with a warning, an index attach quietly"
+    (let [err (java.io.ByteArrayOutputStream.)
+          saved System/err
+          ds (PgTester/dataSource)]
+      (System/setErr (java.io.PrintStream. err true))
+      (try
+        (PgTester/restore ds (str "CREATE TABLE p (id int, flag boolean NOT NULL) PARTITION BY LIST (flag);\n"
+                                  "CREATE TABLE p_yes (id int, flag boolean NOT NULL);\n"
+                                  "CREATE INDEX p_id ON ONLY p USING btree (id);\n"
+                                  "CREATE INDEX p_yes_id ON p_yes USING btree (id);\n"
+                                  "ALTER TABLE ONLY p ATTACH PARTITION p_yes FOR VALUES IN (true);\n"
+                                  "ALTER INDEX p_id ATTACH PARTITION p_yes_id;\n"))
+        (finally (System/setErr saved)))
+      (is (= 1 (count (re-seq #"skipped a partition attach" (str err)))))
+      (is (= [] (jdbc/execute! ds ["select * from p_yes"])))))
+  (testing "COPY data is refused"
+    (is (thrown-with-msg? java.sql.SQLException #"does not read COPY"
+                          (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCOPY t (x) FROM stdin;\n1\n\\.\n"))))
+  (testing "a failing statement is named"
+    (is (thrown-with-msg? java.sql.SQLException #"in: select nope"
+                          (PgTester/restore (PgTester/dataSource) "select nope;\n")))))

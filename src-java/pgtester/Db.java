@@ -1,11 +1,5 @@
 package pgtester;
 
-import clojure.lang.IPersistentMap;
-import clojure.lang.ITransientCollection;
-import clojure.lang.ITransientMap;
-import clojure.lang.PersistentArrayMap;
-import clojure.lang.PersistentHashMap;
-import clojure.lang.PersistentVector;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -17,16 +11,16 @@ import java.util.Objects;
 
 /** an immutable database value. every write produces a new Db sharing what didn't change */
 final class Db {
-    final IPersistentMap tables, sequences, indexes, types, views;
+    final PMap tables, sequences, indexes, types, views;
     final java.util.Set<String> schemas;
     private Map<String, Map<String, Integer>> enumPositions;
 
-    Db(java.util.Set<String> schemas, IPersistentMap tables, IPersistentMap sequences, IPersistentMap indexes, IPersistentMap types, IPersistentMap views) {
+    Db(java.util.Set<String> schemas, PMap tables, PMap sequences, PMap indexes, PMap types, PMap views) {
         this.schemas = schemas;
         this.tables = tables; this.sequences = sequences; this.indexes = indexes; this.types = types; this.views = views;
     }
 
-    static final Db EMPTY = new Db(java.util.Set.of("public"), PersistentArrayMap.EMPTY, PersistentArrayMap.EMPTY, PersistentArrayMap.EMPTY, PersistentArrayMap.EMPTY, PersistentArrayMap.EMPTY);
+    static final Db EMPTY = new Db(java.util.Set.of("public"), PMap.EMPTY, PMap.EMPTY, PMap.EMPTY, PMap.EMPTY, PMap.EMPTY);
 
     Table table(String n) { return n == null ? null : (Table) tables.valAt(n); }
     Sequence sequence(String n) { return n == null ? null : (Sequence) sequences.valAt(n); }
@@ -34,20 +28,42 @@ final class Db {
     EnumDef enumDef(String n) { return n == null ? null : (EnumDef) types.valAt(n); }
     View view(String n) { return n == null ? null : (View) views.valAt(n); }
 
-    @SuppressWarnings("unchecked") Collection<Table> tableList() { return ((Map<String, Table>) tables).values(); }
-    @SuppressWarnings("unchecked") Collection<Sequence> sequenceList() { return ((Map<String, Sequence>) sequences).values(); }
-    @SuppressWarnings("unchecked") Collection<M> indexList() { return ((Map<String, M>) indexes).values(); }
-    @SuppressWarnings("unchecked") Collection<View> viewList() { return ((Map<String, View>) views).values(); }
-    @SuppressWarnings("unchecked") Map<String, EnumDef> typeMap() { return (Map<String, EnumDef>) types; }
+    @SuppressWarnings("unchecked") Collection<Table> tableList() { return ((Map<String, Table>) (Map<?, ?>) tables).values(); }
+    @SuppressWarnings("unchecked") Collection<Sequence> sequenceList() { return ((Map<String, Sequence>) (Map<?, ?>) sequences).values(); }
+    @SuppressWarnings("unchecked") Collection<M> indexList() { return ((Map<String, M>) (Map<?, ?>) indexes).values(); }
+    @SuppressWarnings("unchecked") Collection<View> viewList() { return ((Map<String, View>) (Map<?, ?>) views).values(); }
+    @SuppressWarnings("unchecked") Map<String, EnumDef> typeMap() { return (Map<String, EnumDef>) (Map<?, ?>) types; }
 
-    Db withTables(IPersistentMap m) { return new Db(schemas, m, sequences, indexes, types, views); }
-    Db withSequences(IPersistentMap m) { return new Db(schemas, tables, m, indexes, types, views); }
-    Db withIndexes(IPersistentMap m) { return new Db(schemas, tables, sequences, m, types, views); }
-    Db withTypes(IPersistentMap m) { return new Db(schemas, tables, sequences, indexes, m, views); }
-    Db withViews(IPersistentMap m) { return new Db(schemas, tables, sequences, indexes, types, m); }
+    Db withTables(PMap m) { return new Db(schemas, m, sequences, indexes, types, views); }
+    Db withSequences(PMap m) { return new Db(schemas, tables, m, indexes, types, views); }
+    Db withIndexes(PMap m) { return new Db(schemas, tables, sequences, m, types, views); }
+    Db withTypes(PMap m) { return new Db(schemas, tables, sequences, indexes, m, views); }
+    Db withViews(PMap m) { return new Db(schemas, tables, sequences, indexes, types, m); }
     Db withSchemas(java.util.Set<String> s) { return new Db(java.util.Set.copyOf(s), tables, sequences, indexes, types, views); }
 
-    Db putTable(String n, Table t) { return withTables(tables.assoc(n, t)); }
+    /** a table that references a parent through fk */
+    record Ref(String child, Fk fk) {}
+
+    private volatile Map<String, List<Ref>> referencedBy;
+
+    /** parent table -> the foreign keys pointing at it. built once per schema and kept
+     *  across writes that leave every table's foreign keys alone */
+    Map<String, List<Ref>> referencedBy() {
+        Map<String, List<Ref>> m = referencedBy;
+        if (m == null) {
+            m = new HashMap<>();
+            for (Table t : tableList()) for (Fk fk : t.fks) m.computeIfAbsent(fk.refTable, k -> new ArrayList<>()).add(new Ref(t.name, fk));
+            referencedBy = m;
+        }
+        return m;
+    }
+
+    Db putTable(String n, Table t) {
+        Db d = withTables(tables.assoc(n, t));
+        Table old = table(n);
+        if (old != null && old.fks == t.fks) d.referencedBy = referencedBy;
+        return d;
+    }
     Db putSequence(String n, Sequence s) { return withSequences(sequences.assoc(n, s)); }
 
     /** enum name -> label -> position, for Values.ENUMS */
@@ -61,7 +77,7 @@ final class Db {
         return m;
     }
 
-    static IPersistentMap without(IPersistentMap m, Collection<String> ks) {
+    static PMap without(PMap m, Collection<String> ks) {
         for (String k : ks) m = m.without(k);
         return m;
     }
@@ -75,24 +91,35 @@ final class Column {
     final Node dflt;
     final String sequence;
     final String identity;
+    final Node generated;   // GENERATED ALWAYS AS (generated) STORED
 
     Column(String name, Type type, int[] args, boolean notNull, Node dflt, String sequence, String identity) {
-        this.name = name; this.type = type; this.args = args; this.notNull = notNull; this.dflt = dflt; this.sequence = sequence; this.identity = identity;
+        this(name, type, args, notNull, dflt, sequence, identity, null);
     }
 
-    Column withName(String n) { return new Column(n, type, args, notNull, dflt, sequence, identity); }
-    Column withNotNull(boolean b) { return new Column(name, type, args, b, dflt, sequence, identity); }
-    Column withSequence(String s) { return new Column(name, type, args, notNull, dflt, s, identity); }
-    Column withType(Type t, int[] a) { return new Column(name, t, a, notNull, dflt, sequence, identity); }
-    Column withDefault(Node d) { return new Column(name, type, args, notNull, d, null, identity); }
-    Column withoutSequenceDefault() { return new Column(name, type, args, notNull, null, null, identity); }
+    Column(String name, Type type, int[] args, boolean notNull, Node dflt, String sequence, String identity, Node generated) {
+        this.name = name; this.type = type; this.args = args; this.notNull = notNull; this.dflt = dflt; this.sequence = sequence; this.identity = identity;
+        this.generated = generated;
+    }
+
+    Column withName(String n) { return new Column(n, type, args, notNull, dflt, sequence, identity, generated); }
+    Column withNotNull(boolean b) { return new Column(name, type, args, b, dflt, sequence, identity, generated); }
+    Column withSequence(String s) { return new Column(name, type, args, notNull, dflt, s, identity, generated); }
+    Column withType(Type t, int[] a) { return new Column(name, t, a, notNull, dflt, sequence, identity, generated); }
+    Column withDefault(Node d) { return new Column(name, type, args, notNull, d, null, identity, generated); }
+    Column withoutSequenceDefault() { return new Column(name, type, args, notNull, null, null, identity, generated); }
+    Column withGenerated(Node g) { return new Column(name, type, args, notNull, dflt, sequence, identity, g); }
+
+    /** a column only DEFAULT can be written to */
+    boolean writesDefaultOnly() { return "always".equals(identity) || generated != null; }
 
     @Override public boolean equals(Object o) {
         return o instanceof Column c && c.name.equals(name) && c.type == type && Arrays.equals(c.args, args) && c.notNull == notNull
-            && Objects.equals(c.dflt, dflt) && Objects.equals(c.sequence, sequence) && Objects.equals(c.identity, identity);
+            && Objects.equals(c.dflt, dflt) && Objects.equals(c.sequence, sequence) && Objects.equals(c.identity, identity)
+            && Objects.equals(c.generated, generated);
     }
 
-    @Override public int hashCode() { return Objects.hash(name, type, Arrays.hashCode(args), notNull, dflt, sequence, identity); }
+    @Override public int hashCode() { return Objects.hash(name, type, Arrays.hashCode(args), notNull, dflt, sequence, identity, generated); }
 }
 
 /** a unique constraint or unique index, with its index of normalized key -> row position */
@@ -102,20 +129,24 @@ final class Unique {
     int[] idxs;             // null for an expression index
     boolean primary;
     boolean indexOnly;
+    boolean nullsNotDistinct;
     Ex[] keyFns;            // expression index elements
     Ex pred;                // partial index predicate
-    IPersistentMap index = PersistentHashMap.EMPTY;
+    PMap index = PMap.EMPTY;
 
     Unique copy() {
         Unique u = new Unique();
-        u.name = name; u.columns = columns; u.idxs = idxs; u.primary = primary; u.indexOnly = indexOnly;
+        u.name = name; u.columns = columns; u.idxs = idxs; u.primary = primary; u.indexOnly = indexOnly; u.nullsNotDistinct = nullsNotDistinct;
         u.keyFns = keyFns; u.pred = pred; u.index = index;
         return u;
     }
 
-    Unique withIndex(IPersistentMap m) { Unique u = copy(); u.index = m; return u; }
+    Unique withIndex(PMap m) { Unique u = copy(); u.index = m; return u; }
 
     boolean fullUnique() { return idxs != null && pred == null; }
+
+    /** stands in for null in the key of a NULLS NOT DISTINCT index */
+    static final Object NULL_KEY = new Object();
 
     /** normalized key of row, null when the row can't conflict: deleted, a null key column, or outside a partial index */
     Object key(Object[] row) {
@@ -124,13 +155,13 @@ final class Unique {
         int n = idxs != null ? idxs.length : keyFns.length;
         if (n == 1) {
             Object v = idxs != null ? row[idxs[0]] : keyFns[0].ev(row, Ctx.EMPTY);
-            return v == null ? null : Values.indexKey(v);
+            return v != null ? Values.indexKey(v) : nullsNotDistinct ? NULL_KEY : null;
         }
         List<Object> k = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             Object v = idxs != null ? row[idxs[i]] : keyFns[i].ev(row, Ctx.EMPTY);
-            if (v == null) return null;
-            k.add(Values.indexKey(v));
+            if (v == null && !nullsNotDistinct) return null;
+            k.add(v == null ? NULL_KEY : Values.indexKey(v));
         }
         return k;
     }
@@ -165,16 +196,18 @@ final class Table {
     String name;
     List<Column> columns;
     Map<String, Integer> colIndex;
-    PersistentVector rows = PersistentVector.EMPTY;
+    PVec rows = PVec.EMPTY;
     List<Unique> uniques = List.of();
     List<Fk> fks = List.of();
     List<Check> checks = List.of();
     Object schemaKey;
+    M refreshQuery;         // a materialized view's query, null for a table
+    Ex[] generated;         // by column position, null for a column that is not generated
 
     Table copy() {
         Table t = new Table();
         t.name = name; t.columns = columns; t.colIndex = colIndex; t.rows = rows; t.uniques = uniques;
-        t.fks = fks; t.checks = checks; t.schemaKey = schemaKey;
+        t.fks = fks; t.checks = checks; t.schemaKey = schemaKey; t.refreshQuery = refreshQuery; t.generated = generated;
         return t;
     }
 
@@ -198,18 +231,17 @@ final class Table {
     }
 
     /** rows with the given positions set to null (deleted) and extra appended */
-    static PersistentVector replace(PersistentVector rows, int[] positions, List<Object[]> extra) {
-        ITransientCollection tr = rows.asTransient();
-        clojure.lang.ITransientVector tv = (clojure.lang.ITransientVector) tr;
-        for (int p : positions) tv = (clojure.lang.ITransientVector) tv.assocN(p, null);
-        for (Object[] r : extra) tv = (clojure.lang.ITransientVector) tv.conj(r);
-        return (PersistentVector) tv.persistent();
+    static PVec replace(PVec rows, int[] positions, List<Object[]> extra) {
+        PVec.Builder tv = rows.asTransient();
+        for (int p : positions) tv = tv.assocN(p, null);
+        for (Object[] r : extra) tv = tv.conj(r);
+        return tv.persistent();
     }
 
-    static PersistentVector vec(List<Object[]> rows) {
-        clojure.lang.ITransientVector tv = (clojure.lang.ITransientVector) PersistentVector.EMPTY.asTransient();
-        for (Object[] r : rows) tv = (clojure.lang.ITransientVector) tv.conj(r);
-        return (PersistentVector) tv.persistent();
+    static PVec vec(List<Object[]> rows) {
+        PVec.Builder tv = PVec.EMPTY.asTransient();
+        for (Object[] r : rows) tv = tv.conj(r);
+        return tv.persistent();
     }
 
     /** live (non-deleted) rows */
@@ -219,11 +251,6 @@ final class Table {
         return out;
     }
 
-    static IPersistentMap emptyIndex() { return PersistentHashMap.EMPTY; }
-
-    static ITransientMap transientIndex(IPersistentMap m) {
-        return ((clojure.lang.IEditableCollection) m).asTransient() instanceof ITransientMap tm ? tm : null;
-    }
 }
 
 /** sequence state is shared by every db value holding the same definition, so rollback keeps it */

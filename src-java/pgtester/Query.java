@@ -1,6 +1,5 @@
 package pgtester;
 
-import clojure.lang.PersistentVector;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -86,7 +85,7 @@ final class Query {
 
     /** rows matching pred, read through the index when possible */
     static List<Object[]> candidateRows(Table t, Access a, Ex pred, Ctx c) {
-        PersistentVector rows = t.rows;
+        PVec rows = t.rows;
         int[] positions = indexPositions(t, a, c);
         List<Object[]> out = new ArrayList<>();
         if (positions != null) {
@@ -105,7 +104,7 @@ final class Query {
     }
 
     static int[] matchingPositions(Table t, Access a, Ex pred, Ctx c) {
-        PersistentVector rows = t.rows;
+        PVec rows = t.rows;
         int[] positions = indexPositions(t, a, c);
         int[] out = new int[positions != null ? positions.length : rows.count()];
         int n = 0;
@@ -136,7 +135,7 @@ final class Query {
     static List<Object[]> sourceRows(Db db, Source s, Ctx c) {
         switch (s.kind) {
             case "tagged": {
-                PersistentVector rows = Planner.findTable(db, s.table).rows;
+                PVec rows = Planner.findTable(db, s.table).rows;
                 List<Object[]> out = new ArrayList<>();
                 int n = rows.count();
                 for (int i = 0; i < n; i++) {
