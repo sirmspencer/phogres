@@ -73,6 +73,7 @@ public final class PgTester {
             + "|(?!.*\\srename\\s).*\\sowner\\s+to\\s+\\S+"
             + "|(?:grant|revoke|comment\\s+on|security\\s+label|alter\\s+default\\s+privileges)\\b.*"
             + "|(?:create|alter|drop)\\s+extension\\b.*"
+            + "|(?:create|alter|drop)\\s+(?:role|user|group)\\b.*"
             + "|select\\s+(?:pg_catalog\\.)?set_config\\s*\\(.*"
             + "|alter\\s+table\\s+.*\\s(?:enable|disable|force|no\\s+force)\\s+row\\s+level\\s+security"
             + "|(?:create|alter|drop)\\s+policy\\b.*"
