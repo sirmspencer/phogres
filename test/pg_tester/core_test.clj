@@ -221,7 +221,7 @@
       (try
         (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n")
         (finally (System/setErr saved)))
-      (is (re-find #"skipped a trigger" (str err)))))
+      (is (re-find #"skipped a trigger at line 2" (str err)))))
   (testing "a partition attach is restored, an index attach skipped"
     (let [ds (PgTester/dataSource)]
       (PgTester/restore ds (str "CREATE TABLE p (id int, flag boolean NOT NULL) PARTITION BY LIST (flag);\n"
@@ -264,6 +264,24 @@
   (testing "COPY data is refused"
     (is (thrown-with-msg? java.sql.SQLException #"does not read COPY"
                           (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCOPY t (x) FROM stdin;\n1\n\\.\n"))))
+  (testing "a failing statement's line counts psql commands, comments and blank lines"
+    (is (thrown-with-msg? java.sql.SQLException #"(?s)at line 7\n  in: select nope"
+                          (PgTester/restore (PgTester/dataSource)
+                                            (str "--\n-- a dump\n--\n\\connect shop\n"
+                                                 "CREATE TABLE t (x int);\n\n/* note */ select nope;\n")))))
+  (testing "restoreFile reads a dump file and names it in errors"
+    (let [f (java.io.File/createTempFile "dump" ".sql")
+          ds (PgTester/dataSource)]
+      (try
+        (spit f "CREATE TABLE t (x int);\nINSERT INTO t VALUES (1);\n")
+        (PgTester/restoreFile ds (str f))
+        (is (= [1] (mapv :t/x (jdbc/execute! ds ["select x from t"]))))
+        (spit f "CREATE TABLE u (x int);\n\nselect nope;\n")
+        (is (thrown-with-msg? java.sql.SQLException (re-pattern (str "at " (.getName f) ":3"))
+                              (PgTester/restoreFile (PgTester/dataSource) (str f))))
+        (finally (.delete f))))
+    (is (thrown-with-msg? java.sql.SQLException #"cannot read"
+                          (PgTester/restoreFile (PgTester/dataSource) "/nonexistent/dump.sql"))))
   (testing "a failing statement is named"
     (is (thrown-with-msg? java.sql.SQLException #"in: select nope"
                           (PgTester/restore (PgTester/dataSource) "select nope;\n")))))

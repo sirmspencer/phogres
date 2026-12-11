@@ -1027,19 +1027,26 @@ public final class Parser {
 
     // statement splitting
 
-    public static List<String> splitStatements(String sql) {
+    public static List<String> splitStatements(String sql) { return splitStatements(sql, null); }
+
+    /** sql's statements. starts, when given, receives the offset in sql where each begins */
+    static List<String> splitStatements(String sql, List<Integer> starts) {
         int n = sql.length();
         List<String> out = new ArrayList<>();
         StringBuilder sb = new StringBuilder();
+        int[] start = {-1};
         Runnable flush = () -> {
             String stmt = sb.toString().trim();
-            if (!stmt.isBlank()) out.add(stmt);
+            if (!stmt.isBlank()) { out.add(stmt); if (starts != null) starts.add(start[0]); }
             sb.setLength(0);
+            start[0] = -1;
         };
         int i = 0;
         while (i < n) {
             char c = sql.charAt(i);
             if (c == ';') { flush.run(); i++; continue; }
+            boolean comment = i + 1 < n && ((c == '-' && sql.charAt(i + 1) == '-') || (c == '/' && sql.charAt(i + 1) == '*'));
+            if (start[0] < 0 && !comment && !Character.isWhitespace(c)) start[0] = i;
             if (c == '?' && i + 1 < n && sql.charAt(i + 1) == '?') { sb.append('?'); i += 2; continue; }
             if (c == '\'' || c == '"') {
                 boolean escapes = c == '\'' && i > 0 && (sql.charAt(i - 1) == 'e' || sql.charAt(i - 1) == 'E')

@@ -93,27 +93,50 @@ public final class PgTester {
      *  observe (database settings, ownership, grants, comments, extensions, row security)
      *  are skipped. functions, procedures and aggregates are skipped because pg-tester cannot
      *  run them; triggers are skipped with a warning on stderr, since without them writes
-     *  behave differently. a failing statement is named in the exception */
-    public static void restore(Connection con, String dump) throws SQLException {
+     *  behave differently. a failing statement is named in the exception, with its line */
+    public static void restore(Connection con, String dump) throws SQLException { restore(con, dump, null); }
+
+    /** restore of the dump in the file at path, read as UTF-8. messages give the file and line */
+    public static void restoreFile(Connection con, String path) throws SQLException {
+        String dump;
+        try { dump = java.nio.file.Files.readString(java.nio.file.Path.of(path)); }
+        catch (java.io.IOException e) { throw new SQLException("pg-tester restore cannot read " + path + ": " + e, "58P01", e); }
+        restore(con, dump, java.nio.file.Path.of(path).getFileName().toString());
+    }
+
+    /** restoreFile on a connection from ds, closed afterwards */
+    public static void restoreFile(DataSource ds, String path) throws SQLException {
+        try (Connection con = ds.getConnection()) { restoreFile(con, path); }
+    }
+
+    private static void restore(Connection con, String dump, String file) throws SQLException {
+        // psql commands become blank lines, so lines keep their numbers
         StringBuilder sql = new StringBuilder();
-        for (String line : dump.split("\n", -1)) if (!line.startsWith("\\")) sql.append(line).append('\n');
+        for (String line : dump.split("\n", -1)) sql.append(line.startsWith("\\") ? "" : line).append('\n');
+        String text = sql.toString();
+        List<Integer> starts = new java.util.ArrayList<>();
+        List<String> stmts = Parser.splitStatements(text, starts);
+        int line = 1, pos = 0;
         try (Statement st = con.createStatement()) {
-            for (String stmt : Parser.splitStatements(sql.toString())) {
+            for (int k = 0; k < stmts.size(); k++) {
+                String stmt = stmts.get(k);
+                for (int start = starts.get(k); pos < start; pos++) if (text.charAt(pos) == '\n') line++;
+                String at = file != null ? file + ":" + line : "line " + line;
                 if (RESTORE_IGNORED.matcher(stmt).matches()) continue;
                 if (RESTORE_ROUTINE.matcher(stmt).matches()) {
-                    if (DEBUG) System.err.println("pg-tester restore: skipped " + firstLine(stmt));
+                    if (DEBUG) System.err.println("pg-tester restore: skipped at " + at + ": " + firstLine(stmt));
                     continue;
                 }
                 if (RESTORE_TRIGGER.matcher(stmt).matches()) {
-                    System.err.println("pg-tester restore: skipped a trigger, pg-tester cannot run it: " + firstLine(stmt));
+                    System.err.println("pg-tester restore: skipped a trigger at " + at + ", pg-tester cannot run it: " + firstLine(stmt));
                     continue;
                 }
                 if (RESTORE_COPY.matcher(stmt).matches())
-                    throw new SQLException("pg-tester restore does not read COPY data; dump with --schema-only or --inserts: " + firstLine(stmt), "0A000");
+                    throw new SQLException("pg-tester restore does not read COPY data; dump with --schema-only or --inserts\n  at " + at + ": " + firstLine(stmt), "0A000");
                 try {
                     st.execute(stmt);
                 } catch (SQLException e) {
-                    throw new SQLException(e.getMessage() + "\n  in: " + stmt, e.getSQLState(), e);
+                    throw new SQLException(e.getMessage() + "\n  at " + at + "\n  in: " + stmt, e.getSQLState(), e);
                 }
             }
         }
