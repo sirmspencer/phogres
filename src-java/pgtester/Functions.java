@@ -1083,8 +1083,8 @@ final class Functions {
             case "to_tsvector": case "to_tsquery": case "plainto_tsquery": case "phraseto_tsquery": case "websearch_to_tsquery": {
                 arity(fname, xs, 1, 2);
                 // without a configuration postgres uses default_text_search_config, english
-                if (xs.size() == 1) TextSearch.checkConfig("english");
-                return strict(xs, fname.equals("to_tsvector") ? Type.TSVECTOR : Type.TSQUERY, vs -> {
+                List<X> args = xs.size() == 2 ? xs : List.of(new X((r, c) -> "english", Type.TEXT), xs.get(0));
+                return strict(args, fname.equals("to_tsvector") ? Type.TSVECTOR : Type.TSQUERY, vs -> {
                     String text = Values.textForm(vs[1]);
                     return switch (fname) {
                         case "to_tsvector" -> TextSearch.toTsvector(vs[0], text);

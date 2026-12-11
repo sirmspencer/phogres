@@ -1833,3 +1833,28 @@
     ["create index fts_ftx on fts using gin (to_tsvector('simple'::regconfig, ((coalesce(a, ''::text) || ' '::text) || coalesce(b, ''::text))))"]
     ["insert into fts values ('Hello World', null), ('other', 'thing')"]
     ["select a from fts where to_tsvector('simple'::regconfig, a) @@ to_tsquery('simple', 'hello')"]]))
+
+(deftest text-search-english
+  (same-steps
+   [["select to_tsvector('english', 'The quick brown foxes were running over the lazy dogs')::text"]
+    ["select to_tsvector('english', 'Generously communicated arsenals: dying, lying, skies, news, proceeding')::text"]
+    ["select to_tsvector('english', 'state-of-the-art self-serving NODE3743d0d6 test@example.com 1.2.3 -42 /usr/bin')::text"]
+    ["select to_tsvector('The connections were nationally rationalized')::text"]
+    ["select to_tsquery('english', 'running & !the & (dogs | cats)')::text"]
+    ["select to_tsquery('english', 'cat <-> the <-> dog')::text"]
+    ["select to_tsquery('english', 'the <-> cat <2> sat')::text"]
+    ["select to_tsquery('english', 'connections:*')::text"]
+    ["select to_tsquery('english', 'the & a')::text"]
+    ["select plainto_tsquery('english', 'the cats are running')::text"]
+    ["select phraseto_tsquery('english', 'the cat sat on the mat')::text"]
+    ["select websearch_to_tsquery('english', '\"the running dogs\" or cats -the -foxes')::text"]
+    ["select websearch_to_tsquery('simple', 'a b or c d or e')::text"]
+    ["select to_tsvector('english', 'Cats were running') @@ to_tsquery('english', 'cat & run')"]
+    ["select to_tsvector('english', 'the cat sat on the mat') @@ phraseto_tsquery('english', 'cat sat on a mat')"]
+    ["select to_tsvector('Cats') @@ plainto_tsquery('cat')"]
+    ["create table posts (id int, title text, body text)"]
+    ["insert into posts values (1, 'Running dogs', 'The dogs ran over the hills'), (2, 'Cats', 'A cat sleeps')"]
+    ["create materialized view post_search as select id, to_tsvector(coalesce(title, '') || ' ' || coalesce(body, '')) as doc from posts with no data"]
+    ["refresh materialized view post_search"]
+    ["select id, doc::text from post_search order by id"]
+    ["select id from post_search where doc @@ to_tsquery('dog & hill') order by id"]]))

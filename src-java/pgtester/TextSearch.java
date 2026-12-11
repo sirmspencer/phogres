@@ -3,6 +3,7 @@ package pgtester;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Matcher;
@@ -180,26 +181,46 @@ final class TextSearch {
         return out;
     }
 
-    /** the simple configuration's lexemes for text: each token in lower case */
-    static List<String> lexemes(String s) {
-        List<String> out = new ArrayList<>();
-        for (String t : tokens(s)) out.add(t.toLowerCase());
-        return out;
+    /** postgres's english stop words (tsearch_data/english.stop) */
+    private static final Set<String> STOP_WORDS = Set.of(("i me my myself we our ours ourselves you your yours yourself yourselves "
+        + "he him his himself she her hers herself it its itself they them their theirs themselves what which who whom this that "
+        + "these those am is are was were be been being have has had having do does did doing a an the and but if or because as "
+        + "until while of at by for with about against between into through during before after above below to from up down in "
+        + "out on off over under again further then once here there when where why how all any both each few more most other "
+        + "some such no nor not only own same so than too very s t can will just don should now").split(" "));
+
+    private static final Pattern WORD = Pattern.compile("[\\p{L}-]*\\p{L}[\\p{L}-]*");
+
+    /** whether config is english rather than simple, the two configurations pg-tester has */
+    static boolean english(Object config) {
+        String c = String.valueOf(config).toLowerCase();
+        if (c.startsWith("pg_catalog.")) c = c.substring("pg_catalog.".length());
+        if (c.equals("english")) return true;
+        if (c.equals("simple")) return false;
+        throw SqlErr.unsupported("text search configuration \"%s\" (only simple and english are supported)", config);
     }
 
-    static void checkConfig(Object config) {
-        String c = String.valueOf(config).toLowerCase();
-        if (!(c.equals("simple") || c.equals("pg_catalog.simple")))
-            throw SqlErr.unsupported("text search configuration \"%s\" (only simple is supported)", config);
+    /** text's lexemes, each token in lower case. english stems words, those of letters and hyphens,
+     *  and gives null for a stop word, which is dropped but still takes a position */
+    static List<String> lexemes(boolean english, String s) {
+        List<String> out = new ArrayList<>();
+        for (String t : tokens(s)) {
+            String lower = t.toLowerCase();
+            if (!english || !WORD.matcher(lower).matches()) out.add(lower);
+            else out.add(STOP_WORDS.contains(lower) ? null : EnglishStemmer.stem(lower));
+        }
+        return out;
     }
 
     // tsvector
 
     static TsVector toTsvector(Object config, String text) {
-        checkConfig(config);
         TreeMap<String, TreeSet<Integer>> m = new TreeMap<>();
         int p = 1;
-        for (String lexeme : lexemes(text)) m.computeIfAbsent(lexeme, k -> new TreeSet<>()).add(p++);
+        for (String lexeme : lexemes(english(config), text)) {
+            if (lexeme != null) m.computeIfAbsent(lexeme, k -> new TreeSet<>()).add(p);
+            p++;
+        }
         return new TsVector(m);
     }
 
@@ -251,17 +272,25 @@ final class TextSearch {
         return op.equals("phrase") ? Q.phrase(n, l, r) : Q.bin(op, l, r);
     }
 
+    /** lexemes in a row. a dropped stop word (null) between two widens their distance */
     private static Q phraseOf(List<String> lexs, boolean prefix, String weights) {
         Q acc = null;
-        for (String lexeme : lexs) acc = combine("phrase", 1, acc, Q.lex(lexeme, prefix, weights));
+        int distance = 1;
+        for (String lexeme : lexs) {
+            if (lexeme == null) { if (acc != null) distance++; continue; }
+            acc = combine("phrase", distance, acc, Q.lex(lexeme, prefix, weights));
+            distance = 1;
+        }
         return acc;
     }
 
     private static final Pattern PHRASE_OP = Pattern.compile("^<(-|\\d+)>");
 
     /** to_tsquery syntax. normalize runs each operand through the configuration, as to_tsquery does; the ::tsquery cast keeps operands as written */
-    static TsQuery parseTsquery(String s, boolean normalize) {
-        QueryParser p = new QueryParser(s, normalize);
+    static TsQuery parseTsquery(String s, boolean normalize) { return parseTsquery(s, normalize, false); }
+
+    static TsQuery parseTsquery(String s, boolean normalize, boolean english) {
+        QueryParser p = new QueryParser(s, normalize, english);
         p.skip();
         if (p.at() == 0) return new TsQuery(null);
         Q tree = p.orExpr();
@@ -272,10 +301,10 @@ final class TextSearch {
 
     private static final class QueryParser {
         final String s;
-        final boolean normalize;
+        final boolean normalize, english;
         int pos;
 
-        QueryParser(String s, boolean normalize) { this.s = s; this.normalize = normalize; }
+        QueryParser(String s, boolean normalize, boolean english) { this.s = s; this.normalize = normalize; this.english = english; }
 
         char at() { return pos < s.length() ? s.charAt(pos) : 0; }
 
@@ -319,7 +348,7 @@ final class TextSearch {
                 for (char w : ws) sb.append(w);
                 weights = sb.toString();
             }
-            return normalize ? phraseOf(lexemes(text), prefix, weights) : Q.lex(text, prefix, weights);
+            return normalize ? phraseOf(lexemes(english, text), prefix, weights) : Q.lex(text, prefix, weights);
         }
 
         Q unary() {
@@ -340,8 +369,10 @@ final class TextSearch {
             return operand();
         }
 
+        /** an operand that was only stop words drops out, and its distance carries to the next */
         Q phraseExpr() {
             Q l = unary();
+            int carry = 0;
             while (true) {
                 skip();
                 if (at() != '<') return l;
@@ -349,7 +380,10 @@ final class TextSearch {
                 if (!m.find()) return l;
                 pos += m.group().length();
                 int n = m.group(1).equals("-") ? 1 : Integer.parseInt(m.group(1));
-                l = combine("phrase", n, l, unary());
+                Q r = unary();
+                if (r == null) { if (l != null) carry += n; continue; }
+                l = combine("phrase", n + carry, l, r);
+                carry = 0;
             }
         }
 
@@ -375,28 +409,27 @@ final class TextSearch {
     }
 
     static TsQuery toTsquery(Object config, String text) {
-        checkConfig(config);
-        return parseTsquery(text, true);
+        return parseTsquery(text, true, english(config));
     }
 
     static TsQuery plaintoTsquery(Object config, String text) {
-        checkConfig(config);
         Q acc = null;
-        for (String lexeme : lexemes(text)) acc = combine("and", 0, acc, Q.lex(lexeme, false, ""));
+        for (String lexeme : lexemes(english(config), text))
+            if (lexeme != null) acc = combine("and", 0, acc, Q.lex(lexeme, false, ""));
         return new TsQuery(acc);
     }
 
     static TsQuery phrasetoTsquery(Object config, String text) {
-        checkConfig(config);
-        return new TsQuery(phraseOf(lexemes(text), false, ""));
+        return new TsQuery(phraseOf(lexemes(english(config), text), false, ""));
     }
 
     private static final Pattern WEB_TERM = Pattern.compile("(-?)\"([^\"]*)\"?|(\\S+)");
 
-    /** quoted text is a phrase, -word negates, OR between words is |, other words are ANDed */
+    /** quoted text is a phrase, -word negates, other words are ANDed, and OR between them is |,
+     *  binding more loosely than the ANDs */
     static TsQuery websearchToTsquery(Object config, String text) {
-        checkConfig(config);
-        Q acc = null;
+        boolean english = english(config);
+        Q done = null, acc = null;
         boolean or = false;
         Matcher m = WEB_TERM.matcher(text);
         while (m.find()) {
@@ -414,14 +447,15 @@ final class TextSearch {
                 negated = "-".equals(m.group(1));
                 t = m.group(2);
             }
-            Q term = phraseOf(lexemes(t), false, "");
+            Q term = phraseOf(lexemes(english, t), false, "");
             if (term != null && negated) term = Q.not(term);
             if (term != null) {
-                acc = combine(or ? "or" : "and", 0, acc, term);
+                if (or) { done = combine("or", 0, done, acc); acc = term; }
+                else acc = combine("and", 0, acc, term);
                 or = false;
             }
         }
-        return new TsQuery(acc);
+        return new TsQuery(combine("or", 0, done, acc));
     }
 
     // matching
