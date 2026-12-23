@@ -443,7 +443,28 @@ public final class Values {
         }
         if (v instanceof Json j) return j.text();
         if (v instanceof Interval i) return i.text();
+        if (v instanceof Double d) return floatText(d, false);
+        if (v instanceof Float f) return floatText(f, true);
         return String.valueOf(v);
+    }
+
+    /** postgres float output: shortest digits that read back the same, exponent form outside 1e-4 up to 1e15 (1e6 for float4) */
+    static String floatText(double d, boolean single) {
+        if (Double.isNaN(d)) return "NaN";
+        if (Double.isInfinite(d)) return d > 0 ? "Infinity" : "-Infinity";
+        if (d == 0) return 1 / d < 0 ? "-0" : "0";
+        BigDecimal exact = new BigDecimal(d), digits = exact;
+        for (int precision = 1; precision <= 17; precision++) {
+            digits = exact.round(new java.math.MathContext(precision, RoundingMode.HALF_EVEN));
+            if (single ? digits.floatValue() == (float) d : digits.doubleValue() == d) break;
+        }
+        digits = digits.stripTrailingZeros();
+        int exponent = digits.precision() - digits.scale() - 1;
+        if (exponent >= -4 && exponent < (single ? 6 : 15)) return digits.toPlainString();
+        String unscaled = digits.unscaledValue().abs().toString();
+        StringBuilder sb = new StringBuilder(digits.signum() < 0 ? "-" : "").append(unscaled.charAt(0));
+        if (unscaled.length() > 1) sb.append('.').append(unscaled, 1, unscaled.length());
+        return sb.append(exponent < 0 ? "e-" : "e+").append(String.format("%02d", Math.abs(exponent))).toString();
     }
 
     public static String regclassName(Object s) {
@@ -475,7 +496,13 @@ public final class Values {
         return c;
     }
 
+    private static boolean nonFinite(Number n) {
+        return (n instanceof Double || n instanceof Float) && !Double.isFinite(n.doubleValue());
+    }
+
     public static int compareNumbers(Number x, Number y) {
+        // nan sorts above every number and equals itself, as Double.compare does
+        if (nonFinite(x) || nonFinite(y)) return Double.compare(x.doubleValue(), y.doubleValue());
         if (x instanceof BigDecimal || y instanceof BigDecimal || x instanceof Double || y instanceof Double || x instanceof Float || y instanceof Float)
             return toNumeric(x, null).compareTo(toNumeric(y, null));
         return Long.compare(x.longValue(), y.longValue());

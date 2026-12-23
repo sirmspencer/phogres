@@ -458,7 +458,7 @@ public final class Server {
     /** runs a sql file as psql would: psql commands are skipped, and COPY ... FROM stdin reads the
      *  data lines after it, up to \\. as pg_dump writes them. a failing statement is named with its line */
     static void loadFile(java.sql.Connection con, Path file) throws IOException, java.sql.SQLException {
-        String[] lines = Files.readString(file).split("\n", -1);
+        String[] lines = Files.readString(file).split("\r?\n", -1);
         String name = file.getFileName().toString();
         StringBuilder sql = new StringBuilder();
         int first = 1;
@@ -524,10 +524,15 @@ public final class Server {
         } finally {
             Files.deleteIfExists(log);
         }
+        copyFiles(from, to);
+    }
+
+    /** copies a directory tree file by file, keeping permissions: postgres refuses a data directory others can read */
+    static void copyFiles(Path from, Path to) throws IOException {
         try (Stream<Path> s = Files.walk(from)) {
             for (Path p : (Iterable<Path>) s::iterator) {
-                Path t = to.resolve(from.relativize(p).toString());
-                if (Files.isDirectory(p)) Files.createDirectories(t); else Files.copy(p, t, StandardCopyOption.COPY_ATTRIBUTES);
+                // parents come first, so each directory exists before its contents
+                Files.copy(p, to.resolve(from.relativize(p).toString()), StandardCopyOption.COPY_ATTRIBUTES);
             }
         }
     }
@@ -542,6 +547,9 @@ public final class Server {
         }
     }
 
+    /** how long a run directory may lack its owner file: launch writes it right after creating the directory */
+    private static final long OWNERLESS_GRACE_MILLIS = TimeUnit.MINUTES.toMillis(1);
+
     /** stops and removes servers whose owning JVM has exited */
     public static void cleanStale() {
         Path runs = cacheRoot().resolve("run");
@@ -551,7 +559,11 @@ public final class Server {
         for (Path run : dirs) {
             long owner;
             try { owner = Long.parseLong(Files.readString(run.resolve("owner")).trim()); }
-            catch (IOException | NumberFormatException e) { owner = -1; }
+            catch (IOException | NumberFormatException e) {
+                // a directory just created by another launch has no owner yet
+                if (System.currentTimeMillis() - run.toFile().lastModified() < OWNERLESS_GRACE_MILLIS) continue;
+                owner = -1;
+            }
             if (owner > 0 && ProcessHandle.of(owner).map(ProcessHandle::isAlive).orElse(false)) continue;
             Path data = run.resolve("data");
             postmaster(data).ifPresent(h -> stopServer(data, h));

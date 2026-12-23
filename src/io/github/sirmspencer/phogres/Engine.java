@@ -1210,6 +1210,56 @@ public final class Engine {
         return Parser.transform(ast, x -> x instanceof Node n && n.is("col") && from.equals(n.get(1)) ? Node.of("col", n.get(0), to) : x);
     }
 
+    /** one select's sources: qualifiers naming the target table, all qualifiers, and whether an unqualified column resolves here */
+    record ColScope(Set<String> target, Set<String> quals, boolean provides) {}
+
+    /** applies f to the column references in a view query that resolve to table's column col; a star over the table counts too */
+    static Object mapTableColumn(Db db, Object x, String table, String col, Function<Node, Node> f, List<ColScope> scopes) {
+        if (x instanceof Node n) {
+            if (n.is("col") && col.equals(n.get(1))) {
+                String qual = (String) n.get(0);
+                for (int i = scopes.size() - 1; i >= 0; i--) {
+                    ColScope s = scopes.get(i);
+                    if (qual == null ? s.provides() : s.quals().contains(qual))
+                        return (qual == null ? !s.target().isEmpty() : s.target().contains(qual)) ? f.apply(n) : n;
+                }
+                return n;
+            }
+            Object[] args = new Object[n.a.length];
+            for (int i = 0; i < args.length; i++) args[i] = mapTableColumn(db, n.a[i], table, col, f, scopes);
+            return new Node(n.op, args);
+        }
+        if (x instanceof List<?> l) return mapv(l, v -> mapTableColumn(db, v, table, col, f, scopes));
+        if (!(x instanceof M m)) return x;
+        List<ColScope> inner = scopes;
+        if (m.containsKey("items")) {
+            List<M> sources = new ArrayList<>();
+            if (m.m("from") != null) sources.add(m.m("from"));
+            for (Object j : m.l("joins")) if (((M) j).m("item") != null) sources.add(((M) j).m("item"));
+            Set<String> target = new HashSet<>(), quals = new HashSet<>();
+            boolean provides = false;
+            for (M item : sources) {
+                String qual = item.has("alias") ? item.s("alias") : item.has("table") ? Names.bare(item.s("table")) : null;
+                if (qual != null) quals.add(qual);
+                List<String> aliases = item.l("columns");
+                if (table.equals(item.s("table")) && aliases.isEmpty()) { target.add(qual); provides = true; continue; }
+                Table other = db.table(item.s("table"));
+                View view = other == null ? db.view(item.s("table")) : null;
+                // sources whose columns are unknown here are assumed to have it, so outer references are left alone
+                provides |= !aliases.isEmpty() ? aliases.contains(col)
+                        : other != null ? other.col(col) != null : view != null ? view.columns.contains(col) : true;
+            }
+            for (M item : m.<M>l("items"))
+                if ("all".equals(item.s("kind")) && (item.has("table") ? target.contains(item.s("table")) : !target.isEmpty()))
+                    f.apply(Node.of("col", item.get("table"), col));
+            inner = new ArrayList<>(scopes);
+            inner.add(new ColScope(target, quals, provides));
+        }
+        M out = new M();
+        for (Map.Entry<String, Object> e : m.entrySet()) out.put(e.getKey(), mapTableColumn(db, e.getValue(), table, col, f, inner));
+        return out;
+    }
+
     static Db addConstraint(Db db, Table t, M c, Ctx ctx) {
         String name = t.name;
         Set<String> names = new HashSet<>();
@@ -1323,6 +1373,14 @@ public final class Engine {
         java.util.function.Predicate<Fk> depends = fk -> name.equals(fk.refTable) && fk.refColumns.contains(colName);
         boolean dependents = false;
         for (Table other : db.tableList()) for (Fk fk : other.fks) if (depends.test(fk)) dependents = true;
+        Set<String> readers = new LinkedHashSet<>();
+        for (View v : db.viewList())
+            if (v.depends.contains(name)) mapTableColumn(db, v.query, name, colName, n -> { readers.add(v.name); return n; }, List.of());
+        if (!readers.isEmpty()) {
+            if (!a.b("cascade")) throw SqlErr.of("2BP01", "cannot drop column %s of table %s because other objects depend on it", colName, name);
+            readers.addAll(dependentViews(db, readers));
+            db = db.withViews(Db.without(db.views, readers));
+        }
         if (dependents && !a.b("cascade")) throw SqlErr.of("2BP01", "cannot drop column %s of table %s because other objects depend on it", colName, name);
         Table nt = t.copy();
         List<Column> cols = new ArrayList<>(t.columns);
@@ -1400,7 +1458,14 @@ public final class Engine {
         PMap sqs = db.sequences;
         for (Sequence s : db.sequenceList())
             if (List.of(name, from).equals(s.ownedBy)) { Sequence x = s.copy(); x.ownedBy = List.of(name, to); sqs = sqs.assoc(s.name, x); }
-        return rebuildTable(db.withTables(tables).withIndexes(ixs).withSequences(sqs), nt);
+        // views keep their output column names, which come from v.columns
+        PMap views = db.views;
+        for (View v : db.viewList()) {
+            if (!v.depends.contains(name)) continue;
+            M q = (M) mapTableColumn(db, v.query, name, from, n -> Node.of("col", n.get(0), to), List.of());
+            views = views.assoc(v.name, new View(v.name, q, v.columns, v.types, v.depends));
+        }
+        return rebuildTable(db.withTables(tables).withIndexes(ixs).withSequences(sqs).withViews(views), nt);
     }
 
     static Db renameTable(Db db, Table t, M a) {
@@ -1416,9 +1481,10 @@ public final class Engine {
         PMap tables = mapTables(d, other -> {
             boolean any = false;
             for (Fk fk : other.fks) if (from.equals(fk.refTable)) any = true;
-            if (!any) return other;
+            if (!any && !from.equals(other.partitionOf)) return other;
             Table o = other.copy();
             o.fks = mapv(other.fks, refRen);
+            if (from.equals(other.partitionOf)) o.partitionOf = to;
             return o;
         });
         PMap ixs = db.indexes;
@@ -1443,6 +1509,8 @@ public final class Engine {
         Table nt = t.copy();
         nt.name = to;
         nt.fks = mapv(t.fks, refRen);
+        // partitions now name the new table, so it must be present while routing is rebuilt
+        if (nt.partitionBy != null) tables = tables.assoc(to, nt);
         return rebuildTable(d.withTables(tables).withIndexes(ixs).withSequences(sqs).withViews(views), nt);
     }
 

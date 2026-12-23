@@ -70,7 +70,7 @@ public final class Phogres {
     /** statements in a pg_dump script that change nothing a test can observe */
     private static final java.util.regex.Pattern RESTORE_IGNORED = java.util.regex.Pattern.compile(
         "(?is)(?:(?:create|alter|drop)\\s+database\\b.*"
-            + "|(?!.*\\srename\\s).*\\sowner\\s+to\\s+\\S+"
+            + "|(?!.*\\srename\\s)alter\\s+.*\\sowner\\s+to\\s+\\S+"
             + "|(?:grant|revoke|comment\\s+on|security\\s+label|alter\\s+default\\s+privileges)\\b.*"
             + "|(?:create|alter|drop)\\s+extension\\b.*"
             + "|(?:create|alter|drop)\\s+(?:role|user|group)\\b.*"
@@ -255,10 +255,11 @@ public final class Phogres {
         if (PG_OBJECT != null && PG_OBJECT.isInstance(v)) {
             String kind = (String) call(v, "getType");
             String text = (String) call(v, "getValue");
+            if (text == null) return null;
             if (PG_INTERVAL != null && PG_INTERVAL.isInstance(v))
                 return Interval.parse(call(v, "getYears") + " years " + call(v, "getMonths") + " mons " + call(v, "getDays") + " days "
-                    + call(v, "getHours") + " hours " + call(v, "getMinutes") + " minutes " + call(v, "getSeconds") + " seconds");
-            if (text == null) return null;
+                    + call(v, "getHours") + " hours " + call(v, "getMinutes") + " minutes "
+                    + BigDecimal.valueOf((Double) call(v, "getSeconds")).toPlainString() + " seconds");
             if ("json".equals(kind)) return Json.parse(Type.JSON, text);
             if ("jsonb".equals(kind)) return Json.parse(Type.JSONB, text);
             if ("tsvector".equals(kind)) return Values.coerce(text, Type.TSVECTOR, null);
@@ -392,13 +393,18 @@ public final class Phogres {
         public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
     }
 
-    static Object convertTo(Object v, Class<?> cls) throws SQLException {
+    static Object convertTo(Object v, Type t, Class<?> cls) throws SQLException {
         if (v == null) return null;
         if (cls.isInstance(v)) return v;
-        if (cls == LocalDateTime.class) return ((Timestamp) v).toLocalDateTime();
+        // like pgjdbc, local dates and times come only from date and timestamp columns
+        if (cls == LocalDateTime.class || cls == LocalDate.class) {
+            if (v instanceof Timestamp ts && t != Type.TIMESTAMPTZ)
+                return cls == LocalDate.class ? ts.toLocalDateTime().toLocalDate() : ts.toLocalDateTime();
+            if (v instanceof java.sql.Date d && cls == LocalDate.class) return d.toLocalDate();
+            throw new SQLException("conversion to " + cls + " from " + t + " not supported", "42821");
+        }
         if (cls == OffsetDateTime.class) return ((Timestamp) v).toInstant().atOffset(ZoneOffset.UTC);
         if (cls == Instant.class) return ((Timestamp) v).toInstant();
-        if (cls == LocalDate.class) return ((java.sql.Date) v).toLocalDate();
         if (cls == String.class) return String.valueOf(v);
         throw new SQLException("conversion to " + cls.getName() + " from " + v.getClass().getName() + " not supported", "22023");
     }
@@ -455,10 +461,63 @@ public final class Phogres {
 
         String text(int i) throws SQLException {
             Object v = value(i);
-            return v == null ? null : v instanceof String s ? s : Values.textForm(v);
+            return v == null ? null : v instanceof String s ? s : Functions.text(v, r.types.get(i - 1));
         }
 
-        static Number num(Object v) { return v == null ? 0 : (Number) v; }
+        static SQLException badValue(String type, Object v) {
+            return new SQLException("Bad value for type " + type + " : " + v, "22003");
+        }
+
+        /** v as a whole number in [min, max]; like pgjdbc, text is parsed and fractions truncate */
+        static long whole(Object v, String type, long min, long max) throws SQLException {
+            if (v == null) return 0;
+            if (v instanceof Integer || v instanceof Long || v instanceof Short) {
+                long x = ((Number) v).longValue();
+                if (x >= min && x <= max) return x;
+                throw badValue(type, v);
+            }
+            BigInteger x;
+            try { x = (v instanceof String s ? new BigDecimal(s.trim()) : big(v)).toBigInteger(); }
+            catch (NumberFormatException e) { throw badValue(type, v); }
+            if (x.compareTo(BigInteger.valueOf(min)) < 0 || x.compareTo(BigInteger.valueOf(max)) > 0) throw badValue(type, v);
+            return x.longValue();
+        }
+
+        static double dbl(Object v, String type) throws SQLException {
+            if (v == null) return 0;
+            if (v instanceof Number x) return x.doubleValue();
+            try { return Double.parseDouble(String.valueOf(v).trim()); }
+            catch (NumberFormatException e) { throw badValue(type, v); }
+        }
+
+        static final Set<String> TRUE_TEXT = Set.of("1", "true", "t", "yes", "y", "on");
+        static final Set<String> FALSE_TEXT = Set.of("0", "false", "f", "no", "n", "off");
+
+        /** booleans, or text pgjdbc reads as one */
+        boolean bool(int i) throws SQLException {
+            Object v = value(i);
+            if (v == null) return false;
+            if (v instanceof Boolean b) return b;
+            String s = text(i), key = s.trim().toLowerCase();
+            if (TRUE_TEXT.contains(key)) return true;
+            if (FALSE_TEXT.contains(key)) return false;
+            throw new SQLException("Cannot cast to boolean: \"" + s + "\"", "42846");
+        }
+
+        /** timestamps, dates as midnight, or text parsed as pgjdbc does */
+        Timestamp timestamp(int i) throws SQLException {
+            Object v = value(i);
+            if (v == null || v instanceof Timestamp) return (Timestamp) v;
+            if (v instanceof java.sql.Date d) return new Timestamp(d.getTime());
+            try { return (Timestamp) Values.coerce(String.valueOf(v).trim(), Type.TIMESTAMPTZ, null); }
+            catch (SqlErr e) { throw new SQLException("Bad value for type timestamp/date/time: " + v, "22007"); }
+        }
+
+        java.sql.Date date(int i) throws SQLException {
+            Object v = value(i);
+            if (v == null || v instanceof java.sql.Date) return (java.sql.Date) v;
+            return java.sql.Date.valueOf(timestamp(i).toLocalDateTime().toLocalDate());
+        }
 
         static BigDecimal big(Object v) {
             if (v == null) return null;
@@ -489,9 +548,9 @@ public final class Phogres {
         public Object getObject(int i) throws SQLException { return object(i); }
         public Object getObject(String l) throws SQLException { return object(col(l)); }
         @SuppressWarnings("unchecked")
-        public <T> T getObject(int i, Class<T> cls) throws SQLException { return (T) convertTo(object(i), cls); }
+        public <T> T getObject(int i, Class<T> cls) throws SQLException { return (T) convertTo(object(i), r.types.get(i - 1), cls); }
         @SuppressWarnings("unchecked")
-        public <T> T getObject(String l, Class<T> cls) throws SQLException { return (T) convertTo(object(col(l)), cls); }
+        public <T> T getObject(String l, Class<T> cls) throws SQLException { return getObject(col(l), cls); }
         public String getString(int i) throws SQLException { return text(i); }
         public String getString(String l) throws SQLException { return text(col(l)); }
         /** bytea bytes; other types give their text's bytes, as pgjdbc does */
@@ -504,20 +563,26 @@ public final class Phogres {
         public byte[] getBytes(String l) throws SQLException { return getBytes(col(l)); }
         public java.sql.Array getArray(int i) throws SQLException { return (java.sql.Array) object(i); }
         public java.sql.Array getArray(String l) throws SQLException { return (java.sql.Array) object(col(l)); }
-        public int getInt(int i) throws SQLException { return num(value(i)).intValue(); }
-        public int getInt(String l) throws SQLException { return num(value(col(l))).intValue(); }
-        public long getLong(int i) throws SQLException { return num(value(i)).longValue(); }
-        public long getLong(String l) throws SQLException { return num(value(col(l))).longValue(); }
-        public double getDouble(int i) throws SQLException { return num(value(i)).doubleValue(); }
-        public double getDouble(String l) throws SQLException { return num(value(col(l))).doubleValue(); }
-        public boolean getBoolean(int i) throws SQLException { Object v = value(i); return v != null && !Boolean.FALSE.equals(v); }
-        public boolean getBoolean(String l) throws SQLException { return getBoolean(col(l)); }
+        public byte getByte(int i) throws SQLException { return (byte) whole(value(i), "byte", Byte.MIN_VALUE, Byte.MAX_VALUE); }
+        public byte getByte(String l) throws SQLException { return getByte(col(l)); }
+        public short getShort(int i) throws SQLException { return (short) whole(value(i), "short", Short.MIN_VALUE, Short.MAX_VALUE); }
+        public short getShort(String l) throws SQLException { return getShort(col(l)); }
+        public int getInt(int i) throws SQLException { return (int) whole(value(i), "int", Integer.MIN_VALUE, Integer.MAX_VALUE); }
+        public int getInt(String l) throws SQLException { return getInt(col(l)); }
+        public long getLong(int i) throws SQLException { return whole(value(i), "long", Long.MIN_VALUE, Long.MAX_VALUE); }
+        public long getLong(String l) throws SQLException { return getLong(col(l)); }
+        public float getFloat(int i) throws SQLException { return (float) dbl(value(i), "float"); }
+        public float getFloat(String l) throws SQLException { return getFloat(col(l)); }
+        public double getDouble(int i) throws SQLException { return dbl(value(i), "double"); }
+        public double getDouble(String l) throws SQLException { return getDouble(col(l)); }
+        public boolean getBoolean(int i) throws SQLException { return bool(i); }
+        public boolean getBoolean(String l) throws SQLException { return bool(col(l)); }
         public BigDecimal getBigDecimal(int i) throws SQLException { return big(value(i)); }
         public BigDecimal getBigDecimal(String l) throws SQLException { return big(value(col(l))); }
-        public Timestamp getTimestamp(int i) throws SQLException { return (Timestamp) value(i); }
-        public Timestamp getTimestamp(String l) throws SQLException { return (Timestamp) value(col(l)); }
-        public java.sql.Date getDate(int i) throws SQLException { return (java.sql.Date) value(i); }
-        public java.sql.Date getDate(String l) throws SQLException { return (java.sql.Date) value(col(l)); }
+        public Timestamp getTimestamp(int i) throws SQLException { return timestamp(i); }
+        public Timestamp getTimestamp(String l) throws SQLException { return timestamp(col(l)); }
+        public java.sql.Date getDate(int i) throws SQLException { return date(i); }
+        public java.sql.Date getDate(String l) throws SQLException { return date(col(l)); }
         public <T> T unwrap(Class<T> iface) throws SQLException { return Phogres.unwrap(this, iface); }
         public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
     }

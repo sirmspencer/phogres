@@ -349,7 +349,7 @@ final class Query {
 
     static <T> List<T> page(List<T> rows, Long off, Long lim) {
         int from = off == null ? 0 : (int) Math.min(off, rows.size());
-        int to = lim == null ? rows.size() : (int) Math.min(rows.size(), from + lim);
+        int to = lim == null || lim >= rows.size() - from ? rows.size() : (int) (from + lim);
         return from == 0 && to == rows.size() ? rows : rows.subList(from, to);
     }
 

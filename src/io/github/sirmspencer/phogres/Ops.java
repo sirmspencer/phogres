@@ -226,8 +226,21 @@ final class Ops {
         return ((Timestamp) Values.coerce(v, Type.TIMESTAMP, null)).toLocalDateTime();
     }
 
+    static java.time.Instant instant(Object v) {
+        return ((Timestamp) Values.coerce(v, Type.TIMESTAMPTZ, null)).toInstant();
+    }
+
     static Object timestampPlus(Type t, Object ts, Interval iv) {
-        return Values.coerce(iv.addTo(localTime(ts)), t, null);
+        if (t != Type.TIMESTAMPTZ) return Values.coerce(iv.addTo(localTime(ts)), t, null);
+        // months and days keep the session zone's wall clock, the time part is exact
+        java.time.ZonedDateTime zoned = instant(ts).atZone(java.time.ZoneId.systemDefault()).plusMonths(iv.months).plusDays(iv.days);
+        return Values.coerce(Timestamp.from(zoned.toInstant().plus(iv.micros, ChronoUnit.MICROS)), t, null);
+    }
+
+    static Interval timestampMinus(Type lt, Type rt, Object a, Object b) {
+        if (lt != Type.TIMESTAMPTZ && rt != Type.TIMESTAMPTZ) return Interval.between(localTime(a), localTime(b));
+        long micros = ChronoUnit.MICROS.between(instant(b), instant(a));
+        return new Interval(0, micros / Interval.MICROS_PER_DAY, micros % Interval.MICROS_PER_DAY);
     }
 
     private static boolean isTs(Type t) { return t == Type.TIMESTAMP || t == Type.TIMESTAMPTZ; }
@@ -250,7 +263,7 @@ final class Ops {
                 if (((Number) b).doubleValue() == 0) throw divisionByZero();
                 return iv(a, lt0).times(BigDecimal.ONE.divide(Values.toNumeric(b, null), java.math.MathContext.DECIMAL128));
             }, Type.INTERVAL);
-        if (isTs(lt) && isTs(rt) && o.equals("-")) return new Arith((a, b) -> Interval.between(localTime(a), localTime(b)), Type.INTERVAL);
+        if (isTs(lt) && isTs(rt) && o.equals("-")) return new Arith((a, b) -> timestampMinus(lt, rt, a, b), Type.INTERVAL);
         return null;
     }
 
@@ -323,10 +336,7 @@ final class Ops {
 
     /** sql value as json data, timestamps in iso form */
     static Object jsonScalar(Object v) {
-        if (v instanceof Timestamp ts) {
-            String s = ts.toLocalDateTime().toString();
-            return s.matches(".*T\\d{2}:\\d{2}") ? s + ":00" : s;
-        }
+        if (v instanceof Timestamp ts) return Values.timestampText(ts.toLocalDateTime()).replace(' ', 'T');
         if (v instanceof java.sql.Date || v instanceof java.util.UUID) return v.toString();
         if (v instanceof List<?> l) {
             List<Object> out = new ArrayList<>(l.size());

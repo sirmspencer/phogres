@@ -662,6 +662,12 @@ final class Functions {
         return new Parsed(l, off);
     }
 
+    /** 1-based character position of needle in haystack, 0 when absent */
+    static int charPosition(String haystack, String needle) {
+        int idx = haystack.indexOf(needle);
+        return idx < 0 ? 0 : haystack.codePointCount(0, idx) + 1;
+    }
+
     static ZoneId zone(String z) {
         try {
             switch (z.toUpperCase()) {
@@ -726,10 +732,10 @@ final class Functions {
             }
             case "strpos":
                 arity(fname, xs, 2);
-                return strict(xs, Type.INT4, vs -> Values.textForm(vs[0]).indexOf(Values.textForm(vs[1])) + 1);
+                return strict(xs, Type.INT4, vs -> charPosition(Values.textForm(vs[0]), Values.textForm(vs[1])));
             case "position":
                 arity(fname, xs, 2);
-                return strict(xs, Type.INT4, vs -> Values.textForm(vs[1]).indexOf(Values.textForm(vs[0])) + 1);
+                return strict(xs, Type.INT4, vs -> charPosition(Values.textForm(vs[1]), Values.textForm(vs[0])));
             case "btrim": case "ltrim": case "rtrim": {
                 arity(fname, xs, 1, 2);
                 String mode = fname.equals("btrim") ? "both" : fname.equals("ltrim") ? "leading" : "trailing";

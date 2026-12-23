@@ -84,10 +84,11 @@ public final class Parser {
 
     private static final Pattern ARRAY_SUFFIX = Pattern.compile("(\\s*\\[\\d*\\])+$|\\s+array$");
     private static final Pattern TYPE_ARGS = Pattern.compile("(.*?) ?(?:\\((.*)\\))?");
-    private static final Pattern ENUM_NAME = Pattern.compile("(?:[a-z_][a-z0-9_$]*\\.)?[a-z_][a-z0-9_$]*");
+    private static final Pattern ENUM_NAME = Pattern.compile("(?:(?:[a-z_][a-z0-9_$]*|\"(?:[^\"]|\"\")+\")\\.)?(?:[a-z_][a-z0-9_$]*|\"(?:[^\"]|\"\")+\")");
 
     public static TypeSpec parseType(String s0) {
-        String s = s0.trim().toLowerCase().replaceAll("\\s+", " ");
+        String spaced = s0.trim().replaceAll("\\s+", " ");
+        String s = spaced.toLowerCase();
         boolean array = ARRAY_SUFFIX.matcher(s).find();
         s = ARRAY_SUFFIX.matcher(s).replaceAll("").replaceAll("^(timestamptz|timestamp) ?\\(\\d+\\)", "$1");
         Matcher m = TYPE_ARGS.matcher(s);
@@ -96,7 +97,8 @@ public final class Parser {
         Type t = Type.NAMES.get(base);
         if (t == null) {
             Matcher en = ENUM_NAME.matcher(base);
-            if (en.matches()) t = Type.enumType(base);
+            // quoted parts keep their case, so the name comes from the original text
+            if (en.matches()) t = Type.enumType(qualifiedIdent(spaced.toLowerCase().startsWith(base) ? spaced.substring(0, base.length()) : base));
             else throw SqlErr.of("42704", "type \"%s\" does not exist", base);
         }
         int[] a = null;

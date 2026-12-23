@@ -4,7 +4,6 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -270,9 +269,11 @@ public final class Json {
             Map<?, ?> y = (Map<?, ?>) b;
             if (x.size() != y.size()) return Integer.compare(x.size(), y.size());
             List<String> kx = new ArrayList<>((java.util.Set<String>) x.keySet()), ky = new ArrayList<>((java.util.Set<String>) y.keySet());
-            Collections.sort(kx); Collections.sort(ky);
+            // postgres walks keys and values together in jsonb key order
+            kx.sort(KEY_ORDER); ky.sort(KEY_ORDER);
             for (int i = 0; i < kx.size(); i++) {
                 int c = kx.get(i).compareTo(ky.get(i));
+                if (c == 0) c = compareData(x.get(kx.get(i)), y.get(ky.get(i)));
                 if (c != 0) return c;
             }
             return 0;
