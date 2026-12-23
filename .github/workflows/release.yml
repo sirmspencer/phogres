@@ -1,6 +1,7 @@
-# runs the tests against a real postgres 17. a v* tag then signs the jars, uploads them
-# to maven central and publishes a github release. the central upload waits in the
-# portal until it is published there by hand
+# runs the tests against a real postgres 17 on macos, where its floating point results
+# match the java math phogres uses; glibc's cbrt, for one, is not correctly rounded.
+# a v* tag then signs the jars, uploads them to maven central and publishes a github
+# release. the central upload waits in the portal until it is published there by hand
 name: release
 
 on:
@@ -13,7 +14,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -31,14 +32,10 @@ jobs:
             ~/.gitlibs
           key: deps-${{ runner.os }}-${{ hashFiles('deps.edn', 'pom.xml') }}
           restore-keys: deps-${{ runner.os }}-
-      # the comparison tests check results against the same postgres major version used locally
+      # bin/pg-cluster uses homebrew's postgresql@17 by default
       - name: install postgres 17
-        run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-17
+        run: brew install postgresql@17
       - name: test
-        env:
-          PG_BIN: /usr/lib/postgresql/17/bin
         run: |
           bin/build-java
           bin/pg-cluster init
