@@ -4,7 +4,7 @@ The name is a deliberate misspelling of "faux" combined with "postgres": a fake 
 
 phogres is an in-memory database for tests that behaves like PostgreSQL. It is written in Java, runs in the test JVM, and is exposed through standard JDBC (`javax.sql.DataSource` and `java.sql.Connection`), so code that talks to PostgreSQL through JDBC can run against it without a server.
 
-For tests that need exact PostgreSQL behavior, phogres can also start a real PostgreSQL server for the test run.
+For tests that need exact PostgreSQL behavior, [realgres](https://github.com/sirmspencer/realgres) starts real PostgreSQL servers from the JVM.
 
 ## Installation
 
@@ -66,19 +66,6 @@ A schema produced by `pg_dump` can be loaded from a string or a file. Role state
 Phogres.restoreFile(ds, "db/schema.sql");
 Phogres.restore(ds, schemaSql);
 ```
-
-## Real PostgreSQL servers
-
-`Server` starts a real PostgreSQL server for tests. The binaries come from the `io.zonky.test.postgres:embedded-postgres-binaries-*` artifact for the current platform. phogres looks for it on the classpath and in the local Maven repository, downloads it otherwise, and unpacks it once into a cache directory.
-
-```java
-try (Server.Database db = Server.database(List.of("db/schema.sql"))) {
-    DataSource ds = db.dataSource();
-    String url = db.jdbcUrl();
-}
-```
-
-Each server runs on its own data directory and stops when the database is closed or the JVM exits. Servers left behind by a JVM that exited are cleaned up the next time a server starts.
 
 ## License
 
