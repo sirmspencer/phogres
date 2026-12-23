@@ -2,7 +2,7 @@
   "pg-tester's persistent vector and map against java.util collections, over random operations"
   (:require [clojure.test :refer [deftest is testing]])
   (:import [java.util ArrayList HashMap Random]
-           [pgtester PMap PVec]))
+           [io.github.sirmspencer.phogres PMap PVec]))
 
 (defn- vec-items
   [^PVec v]
@@ -112,7 +112,7 @@
   ;; past 32^3 elements the trie is four levels deep
   (let [n 40000
         by-conj (reduce (fn [^PVec v i] (.conj v i)) PVec/EMPTY (range n))
-        by-builder (.persistent ^pgtester.PVec$Builder (reduce (fn [^pgtester.PVec$Builder b i] (.conj b i)) (.asTransient PVec/EMPTY) (range n)))
+        by-builder (.persistent ^io.github.sirmspencer.phogres.PVec$Builder (reduce (fn [^io.github.sirmspencer.phogres.PVec$Builder b i] (.conj b i)) (.asTransient PVec/EMPTY) (range n)))
         changed (reduce (fn [^PVec v i] (.assocN v (int i) (- i))) by-builder (range 0 n 997))]
     (is (= (range n) (vec-items by-conj)))
     (is (= (range n) (vec-items by-builder)))

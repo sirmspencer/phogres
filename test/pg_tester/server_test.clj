@@ -2,9 +2,9 @@
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc])
-  (:import (pgtester Server)))
+  (:import (io.github.sirmspencer.phogres Server)))
 
-(defn- ds [^pgtester.Server$Instance in]
+(defn- ds [^io.github.sirmspencer.phogres.Server$Instance in]
   (jdbc/get-datasource {:jdbcUrl (str "jdbc:postgresql://localhost:" (.port in) "/postgres?user=postgres")}))
 
 (deftest server-lifecycle
@@ -33,7 +33,7 @@
     (spit f text)
     (.toPath f)))
 
-(defn- db-ds [^pgtester.Server$Instance in db]
+(defn- db-ds [^io.github.sirmspencer.phogres.Server$Instance in db]
   (jdbc/get-datasource {:jdbcUrl (str "jdbc:postgresql://localhost:" (.port in) "/" db "?user=postgres")}))
 
 (defn- cluster-dir [files]

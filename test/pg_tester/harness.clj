@@ -68,7 +68,7 @@
 
 (def impls
   "the pg-tester implementations every comparison runs against"
-  [["java" #(pgtester.PgTester/dataSource)]])
+  [["java" #(io.github.sirmspencer.phogres.Phogres/dataSource)]])
 
 (defn with-fake
   "runs (f con) against a fresh database of the given implementation"

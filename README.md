@@ -29,7 +29,7 @@ phogres requires Java 21 or later.
 ## In-memory databases
 
 ```java
-DataSource ds = PgTester.dataSource();
+DataSource ds = Phogres.dataSource();
 
 try (Connection con = ds.getConnection();
      Statement st = con.createStatement()) {
@@ -38,20 +38,20 @@ try (Connection con = ds.getConnection();
 }
 ```
 
-Each call to `PgTester.dataSource()` returns a fresh, empty database. A `Database` can be created explicitly and shared between data sources and connections:
+Each call to `Phogres.dataSource()` returns a fresh, empty database. A `Database` can be created explicitly and shared between data sources and connections:
 
 ```java
-PgTester.Database db = PgTester.createDb();
-DataSource ds = PgTester.dataSource(db);
-Connection con = PgTester.connection(db);
+Phogres.Database db = Phogres.createDb();
+DataSource ds = Phogres.dataSource(db);
+Connection con = Phogres.connection(db);
 ```
 
 Named databases are held in a registry and can be reset or dropped between tests:
 
 ```java
-PgTester.Database db = PgTester.namedDb("app");
-PgTester.resetDb("app");
-PgTester.dropDb("app");
+Phogres.Database db = Phogres.namedDb("app");
+Phogres.resetDb("app");
+Phogres.dropDb("app");
 ```
 
 ### JDBC URLs
@@ -63,8 +63,8 @@ phogres registers a JDBC driver for the `jdbc:pg-tester` prefix. `jdbc:pg-tester
 A schema produced by `pg_dump` can be loaded from a string or a file. Role statements are skipped, and errors report the line of the failing statement.
 
 ```java
-PgTester.restoreFile(ds, "db/schema.sql");
-PgTester.restore(ds, schemaSql);
+Phogres.restoreFile(ds, "db/schema.sql");
+Phogres.restore(ds, schemaSql);
 ```
 
 ## Real PostgreSQL servers

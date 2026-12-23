@@ -3,11 +3,11 @@
   (:require [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs])
-  (:import [pgtester PgTester]))
+  (:import [io.github.sirmspencer.phogres Phogres]))
 
 (def impls
-  [{:name "java" :datasource #(PgTester/dataSource) :prefix PgTester/URL_PREFIX
-    :reset #(PgTester/resetDb %) :drop-db #(PgTester/dropDb %)}])
+  [{:name "java" :datasource #(Phogres/dataSource) :prefix Phogres/URL_PREFIX
+    :reset #(Phogres/resetDb %) :drop-db #(Phogres/dropDb %)}])
 
 (defmacro each-impl
   "runs body once per implementation, with binding bound to its entry in impls"
@@ -205,8 +205,8 @@
        "ALTER DEFAULT PRIVILEGES FOR ROLE owner_b GRANT SELECT ON TABLES TO owner_c;\n"))
 
 (deftest restore-pg-dump
-  (let [ds (PgTester/dataSource)]
-    (PgTester/restore ds dump)
+  (let [ds (Phogres/dataSource)]
+    (Phogres/restore ds dump)
     (testing "tables and constraints are created"
       (jdbc/execute! ds ["insert into sales.daas values ('00000000-0000-0000-0000-000000000001', 'd1')"])
       (is (thrown-with-msg? java.sql.SQLException #"duplicate key"
@@ -219,12 +219,12 @@
           saved System/err]
       (System/setErr (java.io.PrintStream. err true))
       (try
-        (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n")
+        (Phogres/restore (Phogres/dataSource) "CREATE TABLE t (x int);\nCREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n")
         (finally (System/setErr saved)))
       (is (re-find #"skipped a trigger at line 2" (str err)))))
   (testing "a partition attach is restored, an index attach skipped"
-    (let [ds (PgTester/dataSource)]
-      (PgTester/restore ds (str "CREATE TABLE p (id int, flag boolean NOT NULL) PARTITION BY LIST (flag);\n"
+    (let [ds (Phogres/dataSource)]
+      (Phogres/restore ds (str "CREATE TABLE p (id int, flag boolean NOT NULL) PARTITION BY LIST (flag);\n"
                                 "CREATE TABLE p_yes (id int, flag boolean NOT NULL);\n"
                                 "CREATE INDEX p_id ON ONLY p USING btree (id);\n"
                                 "CREATE INDEX p_yes_id ON p_yes USING btree (id);\n"
@@ -233,9 +233,9 @@
       (jdbc/execute! ds ["insert into p values (1, true)"])
       (is (= [1] (mapv :p_yes/id (jdbc/execute! ds ["select id from p_yes"]))))))
   (testing "a partitioned table as pg_dump writes it"
-    (let [ds (PgTester/dataSource)
+    (let [ds (Phogres/dataSource)
           q #(jdbc/execute! ds [%] {:builder-fn next.jdbc.result-set/as-unqualified-maps})]
-      (PgTester/restore ds (str "CREATE SCHEMA shop;\n"
+      (Phogres/restore ds (str "CREATE SCHEMA shop;\n"
                                 "CREATE TABLE shop.line (id integer NOT NULL, partitioned boolean NOT NULL, qty integer) PARTITION BY LIST (partitioned);\n"
                                 "CREATE SEQUENCE shop.line_id_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;\n"
                                 "ALTER SEQUENCE shop.line_id_seq OWNED BY shop.line.id;\n"
@@ -263,25 +263,25 @@
                             (q "insert into shop.note values (2, true)")))))
   (testing "COPY data is refused"
     (is (thrown-with-msg? java.sql.SQLException #"does not read COPY"
-                          (PgTester/restore (PgTester/dataSource) "CREATE TABLE t (x int);\nCOPY t (x) FROM stdin;\n1\n\\.\n"))))
+                          (Phogres/restore (Phogres/dataSource) "CREATE TABLE t (x int);\nCOPY t (x) FROM stdin;\n1\n\\.\n"))))
   (testing "a failing statement's line counts psql commands, comments and blank lines"
     (is (thrown-with-msg? java.sql.SQLException #"(?s)at line 7\n  in: select nope"
-                          (PgTester/restore (PgTester/dataSource)
+                          (Phogres/restore (Phogres/dataSource)
                                             (str "--\n-- a dump\n--\n\\connect shop\n"
                                                  "CREATE TABLE t (x int);\n\n/* note */ select nope;\n")))))
   (testing "restoreFile reads a dump file and names it in errors"
     (let [f (java.io.File/createTempFile "dump" ".sql")
-          ds (PgTester/dataSource)]
+          ds (Phogres/dataSource)]
       (try
         (spit f "CREATE TABLE t (x int);\nINSERT INTO t VALUES (1);\n")
-        (PgTester/restoreFile ds (str f))
+        (Phogres/restoreFile ds (str f))
         (is (= [1] (mapv :t/x (jdbc/execute! ds ["select x from t"]))))
         (spit f "CREATE TABLE u (x int);\n\nselect nope;\n")
         (is (thrown-with-msg? java.sql.SQLException (re-pattern (str "at " (.getName f) ":3"))
-                              (PgTester/restoreFile (PgTester/dataSource) (str f))))
+                              (Phogres/restoreFile (Phogres/dataSource) (str f))))
         (finally (.delete f))))
     (is (thrown-with-msg? java.sql.SQLException #"cannot read"
-                          (PgTester/restoreFile (PgTester/dataSource) "/nonexistent/dump.sql"))))
+                          (Phogres/restoreFile (Phogres/dataSource) "/nonexistent/dump.sql"))))
   (testing "a failing statement is named"
     (is (thrown-with-msg? java.sql.SQLException #"in: select nope"
-                          (PgTester/restore (PgTester/dataSource) "select nope;\n")))))
+                          (Phogres/restore (Phogres/dataSource) "select nope;\n")))))
