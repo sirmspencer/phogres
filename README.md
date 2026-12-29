@@ -1,6 +1,6 @@
 # phogres
 
-The name is a deliberate misspelling of "faux" combined with "postgres": a fake PostgreSQL. It is pronounced like "faux-gres".
+The name is a deliberate misspelling of "faux" combined with "postgres": a fake PostgreSQL. It is pronounced like "fo-gres".
 
 phogres is an in-memory database for tests that behaves like PostgreSQL. It is written in Java, runs in the test JVM, and is exposed through standard JDBC (`javax.sql.DataSource` and `java.sql.Connection`), so code that talks to PostgreSQL through JDBC can run against it without a server.
 
