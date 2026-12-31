@@ -1,7 +1,7 @@
 # runs the tests against a real postgres 17 on macos, where its floating point results
 # match the java math phogres uses; glibc's cbrt, for one, is not correctly rounded.
 # a v* tag then signs the jars, uploads them to maven central and publishes a github
-# release. the central upload waits in the portal until it is published there by hand
+# release. central publishes the upload once it validates
 name: release
 
 on:
